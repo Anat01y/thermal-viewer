@@ -12,3 +12,8 @@ long p09_set_stream_type(uint32_t locationID, uint8_t streamType);
 
 /// Reads the thermometry calibration file (command 2054, "TMMODULE", ~14 KB). Returns its size or a negative error.
 long p09_read_thermometry(uint32_t locationID, uint8_t *out, size_t capacity);
+/// Writes one sensor register (command 2148, as the vendor app does at start-up). Returns 0 on success.
+long p09_set_register(uint32_t locationID, int reg, int value);
+/// Reads NUC_PARAM (command 2150) of the given type into 10 floats. Type 1 slot 0 = responsivity factor k
+/// (integration time = 39 + 50 k). Returns 10 on success, negative on error.
+long p09_read_nuc_param(uint32_t locationID, uint32_t type, float *out10);

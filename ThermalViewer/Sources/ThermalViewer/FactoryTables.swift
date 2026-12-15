@@ -5,6 +5,12 @@ struct FactoryNUC {
     struct Base {
         var temp: Int          // FPA temperature of the base, in °C x 50 (same scale as fpaTemp50)
         var offset: [Float]    // 96 x 116 (image rows, then 20 blind rows), 4x raw counts
+        /// Per-pixel temperature slope (s16), image rows made zero-mean as the vendor does (gear 1).
+        var alpha: [Float] = []
+        /// Sensor register 8 value the vendor writes when this base is selected ("AvgVal", platform byte).
+        var platform: Int = 0
+        /// Scale of the alpha term (vendor tempDiff).
+        var tempDiff: Int = 0
     }
     var gain: [Float]          // 96 x 96, 1.0 = nominal
     var bases: [Base]          // sorted by temp
@@ -14,6 +20,18 @@ struct FactoryNUC {
         var idx = 0
         for (i, b) in bases.enumerated() where Float(b.temp) <= fpaTemp50 { idx = i }
         return idx
+    }
+}
+
+/// Sensor register setup the vendor app writes at every connection (libMicroDM updateSmartData; values
+/// from its log): IC 5, integration time from the camera's responsivity factor, then fixed values.
+/// Register 8 is later set to the selected base's platform value. Registers reset when the camera is unplugged.
+enum SensorSetup {
+    /// k = NUC_PARAM type 1 slot 0. Integration time = trunc(T3 + (T2 - T1) k) with T1 39, T2 89, T3 39.
+    static func registers(responsivity k: Float) -> [(reg: Int, value: Int)]? {
+        guard k.isFinite, k > 0.3, k < 1.5 else { return nil }
+        let it = Int(39 + 50 * k)
+        return [(1, 5), (2, it), (6, 0), (8, 17), (9, 16), (16, 3), (17, 39), (22, 1)]
     }
 }
 
@@ -29,6 +47,23 @@ enum FactoryTables {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("ThermalViewer/Factory", isDirectory: true)
     }
+    /// Non-stationary compensation file (type 0x0A, 1200 bytes = 150 x f64): per base [e0, e1, e2, x] at
+    /// (base-1)*4 (1-based base), warm-up speed polynomial at 144...148. Cached like the gain table.
+    static let nonStationaryFileType: UInt8 = 0x0A
+    static func nonStationary(serial: String, download: () -> Data?) -> [Double]? {
+        let file = url(serial, "nonstat")
+        var data = try? Data(contentsOf: file)
+        if (data?.count ?? 0) < 1200 {
+            guard let d = download(), d.count >= 1200 else { return nil }
+            data = d
+            try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try? d.write(to: file, options: .atomic)
+        }
+        return data!.withUnsafeBytes { raw in
+            (0..<150).map { Double(bitPattern: UInt64(littleEndian: raw.loadUnaligned(fromByteOffset: $0 * 8, as: UInt64.self))) }
+        }
+    }
+
     private static func url(_ serial: String, _ suffix: String) -> URL {
         directory.appendingPathComponent("\(serial.replacingOccurrences(of: "/", with: "_"))_\(suffix).bin")
     }
@@ -109,7 +144,20 @@ enum FactoryTables {
                 for k in 0..<n {
                     t[k] = Float(UInt16(littleEndian: raw.loadUnaligned(fromByteOffset: off + k * 2, as: UInt16.self)))
                 }
-                bases.append(.init(temp: baseTemp, offset: t))
+                var a = [Float](repeating: 0, count: n)
+                let aaddr = u32(e + 16), aoff = seg + aaddr - 0xE0000 + 9
+                if aaddr >= 0xE0000, aoff + n * 2 <= raw.count {
+                    var sum = 0
+                    for k in 0..<n {
+                        let v = Int(Int16(littleEndian: raw.loadUnaligned(fromByteOffset: aoff + k * 2, as: Int16.self)))
+                        a[k] = Float(v)
+                        if k < 96 * 96 { sum += v }
+                    }
+                    let mean = Float(sum / (96 * 96))   // C division: truncates toward zero
+                    for k in 0..<(96 * 96) { a[k] -= mean }
+                }
+                let td = Int(UInt16(littleEndian: raw.loadUnaligned(fromByteOffset: e + 24, as: UInt16.self)))
+                bases.append(.init(temp: baseTemp, offset: t, alpha: a, platform: Int(raw[e + 2]), tempDiff: td))
             }
             return bases.isEmpty ? nil : bases.sorted { $0.temp < $1.temp }
         }

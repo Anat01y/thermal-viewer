@@ -63,6 +63,8 @@ final class ThermalModel: ObservableObject {
     private nonisolated(unsafe) var debugFrames = 0
     private nonisolated(unsafe) var frameTimes: [TimeInterval] = []
     private nonisolated(unsafe) var calibrationFrames: [RawFrame] = []
+    private nonisolated(unsafe) var processTime: TimeInterval = 0
+    private nonisolated(unsafe) var dumpSerial = "camera"
     private nonisolated(unsafe) var calibrationTarget = 0
     private var streaming = false
     private var backgroundRetries = 0
@@ -103,8 +105,9 @@ final class ThermalModel: ObservableObject {
         let sn = a.serialNumber
         connectionGeneration += 1
         backgroundRetries = 0
-        queue.async { [processor, assembler] in
+        queue.async { [self] in
             processor.patternSerial = sn
+            debugFrames = 0; dumpSerial = sn
             processor.calibration = cal
             processor.gain = nil
             processor.factoryBases = nil
@@ -114,8 +117,40 @@ final class ThermalModel: ObservableObject {
         Task { await prepareAndStart(serial: a.serialNumber, generation: generation) }
     }
 
+    /// Vendor sensor setup: read the responsivity factor, write the registers, keep register 8 in step with the
+    /// selected base. Re-run automatically if frames show the camera at its power-on defaults.
+    private var sensorSetupRunning = false
+    nonisolated(unsafe) private var lastSetupRequest: Double = 0
+    func configureSensor() async {
+        guard settings.vendorSensorSetup else {
+            queue.async { [processor] in processor.onSensorPlatform = nil }
+            return
+        }
+        guard !sensorSetupRunning else { return }
+        sensorSetupRunning = true
+        defer { sensorSetupRunning = false }
+        var params: [Float]?
+        for attempt in 0..<3 where params == nil {
+            if attempt > 0 { try? await Task.sleep(nanoseconds: 300_000_000) }
+            params = await accessory.readNucParam(1)
+        }
+        if let p = params, let regs = SensorSetup.registers(responsivity: p[0]) {
+            var failed = 0
+            for r in regs where !(await accessory.setRegister(r.reg, r.value)) { failed += 1 }
+            NSLog("ThermalViewer: sensor setup k=%.4f IT=%d, %d write(s) failed", p[0], regs[1].value, failed)
+        } else {
+            NSLog("ThermalViewer: NUC_PARAM read failed; sensor left at defaults")
+        }
+        let acc = accessory
+        queue.async { [processor] in
+            processor.onSensorPlatform = { v in Task { @MainActor in _ = await acc.setRegister(8, v) } }
+            processor.forceBaseReselect()
+        }
+    }
+
     private func disconnected() {
         if recordingSince != nil { stopRecording() }
+        queue.async { [processor] in processor.flushPattern() }
         connectionGeneration += 1
         backgroundRetries = 0
         if calibrating {
@@ -161,6 +196,15 @@ final class ThermalModel: ObservableObject {
         guard current() else { return }
         let rm = radiometry
         queue.async { [processor] in processor.radiometry = rm }
+        var nsData: Data?
+        if FactoryTables.nonStationary(serial: serial, download: { nil }) == nil {
+            nsData = await accessory.readFile(FactoryTables.nonStationaryFileType)
+        }
+        let nonStat = FactoryTables.nonStationary(serial: serial) { nsData }
+        NSLog("ThermalViewer: non-stationary file %@", nonStat == nil ? "missing" : "ok")
+        queue.async { [processor] in processor.nonStationary = nonStat }
+        await configureSensor()
+        guard current() else { return }
         let bases = FactoryTables.cachedBackground(serial: serial).flatMap { FactoryTables.parseBackground($0) }
         var needBackground = bases == nil && gain != nil
         if needBackground, !(await accessory.setStreamType(FactoryTables.streamTypeWithBackground)) {
@@ -213,6 +257,7 @@ final class ThermalModel: ObservableObject {
 
     func pause() {
         appActive = false
+        queue.async { [processor] in processor.flushPattern() }
         if fusion.mode.usesCamera { camera.stop() }
         guard streaming else { return }
         streaming = false
@@ -293,7 +338,7 @@ final class ThermalModel: ObservableObject {
         debugFrames += 1
 
         if ProcessInfo.processInfo.environment["THERMALVIEWER_DUMP"] != nil, debugFrames >= 100, debugFrames < 150 {
-            let url = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("dump.raw")
+            let url = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("dump_\(dumpSerial).raw")
             if debugFrames == 100 { try? Data().write(to: url) }
             if let h = try? FileHandle(forWritingTo: url) {
                 h.seekToEndOfFile(); h.write(raw.words.withUnsafeBufferPointer { Data(buffer: $0) }); try? h.close()
@@ -311,8 +356,18 @@ final class ThermalModel: ObservableObject {
             }
         }
         if busy { return }   // drop display frames if the UI is behind
+        let t0 = ProcessInfo.processInfo.systemUptime
         guard let processed = processor.process(raw) else { return }
+        if processed.mode == .factory, !processor.sensorConfigured, processor.settings.vendorSensorSetup,
+           raw.timestamp - lastSetupRequest > 10 || raw.timestamp < lastSetupRequest {
+            lastSetupRequest = raw.timestamp
+            Task { @MainActor in await self.configureSensor() }
+        }
+        processTime += ProcessInfo.processInfo.systemUptime - t0
         if debugFrames % 125 == 0 {
+            NSLog("ThermalViewer: processing %.1f ms/frame (upscale x%d, %dx%d)", processTime / 125 * 1000,
+                  processor.settings.upscale, processed.image.width, processed.image.height)
+            processTime = 0
             let v = processed.values
             let mean = v.reduce(0, +) / Float(v.count)
             let sd = (v.map { ($0 - mean) * ($0 - mean) }.reduce(0, +) / Float(v.count)).squareRoot()
