@@ -1,0 +1,165 @@
+import SwiftUI
+
+struct SettingsView: View {
+    @EnvironmentObject var model: ThermalModel
+    @Environment(\.dismiss) private var dismiss
+    @Binding var showFusionCalibration: Bool
+    @State private var confirmCalibration = false
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                measurementSection
+                Section("Image") {
+                    Picker("Upscaling", selection: $model.settings.upscale) {
+                        Text("Off").tag(1); Text("×2").tag(2); Text("×4").tag(4)
+                    }
+                    Picker("Colour distribution", selection: $model.settings.equalize) {
+                        Text("Linear").tag(false); Text("Equalised (more detail)").tag(true)
+                    }
+                    Picker("Rotation", selection: $model.settings.rotation) {
+                        ForEach(Rotation.allCases) { Text($0.label).tag($0) }
+                    }
+                    Toggle("Mirror", isOn: $model.settings.mirror)
+                    VStack(alignment: .leading) {
+                        Text("Noise filter")
+                        Slider(value: $model.settings.temporalSmoothing, in: 0...0.9)
+                    }
+                    Toggle("Remove stripes", isOn: $model.settings.destripe)
+                    Toggle("Remove fixed pattern", isOn: $model.settings.removePattern)
+                    Toggle("Repair bad pixels", isOn: $model.settings.repairBadPixels)
+                }
+                Section {
+                    Picker("Highlight", selection: $model.settings.highlight) {
+                        ForEach(HighlightMode.allCases) { Text($0.rawValue).tag($0) }
+                    }
+                    if model.settings.highlight != .off {
+                        if model.settings.highlight != .above {
+                            Stepper(String(format: "Lower %.0f °C", model.settings.highlightLow),
+                                    value: $model.settings.highlightLow, in: -40...180, step: 1)
+                        }
+                        if model.settings.highlight != .below {
+                            Stepper(String(format: "Upper %.0f °C", model.settings.highlightHigh),
+                                    value: $model.settings.highlightHigh, in: -40...180, step: 1)
+                        }
+                    }
+                } header: { Text("Highlight") } footer: { Text("Colours only the temperatures in the chosen band; the rest is grey.") }
+                Section {
+                    Toggle("Automatic", isOn: $model.settings.autoRange)
+                    if model.settings.autoRange {
+                        Stepper(String(format: "Min. auto range %.1f °C", model.settings.minimumSpan / 25),
+                                value: $model.settings.minimumSpan, in: 12...250, step: 12.5)
+                    } else {
+                        Stepper("Low: \(Int(model.settings.manualLow))", value: $model.settings.manualLow, step: 10)
+                        Stepper("High: \(Int(model.settings.manualHigh))", value: $model.settings.manualHigh, step: 10)
+                        Button("Lock current range") {
+                            if let f = model.frame {
+                                model.settings.manualLow = Double(f.displayLow.rounded())
+                                model.settings.manualHigh = Double(f.displayHigh.rounded())
+                            }
+                        }
+                    }
+                } header: { Text("Range") } footer: { Text("Manual limits are in sensor counts (about 25 counts per °C).") }
+                Section("On-screen readings") {
+                    Toggle("Hottest point", isOn: $model.measurement.showMax)
+                    Toggle("Coldest point", isOn: $model.measurement.showMin)
+                    Toggle("Centre", isOn: $model.measurement.showCenter)
+                    Picker("Rule readings", selection: $model.measurement.labelsAtRules) {
+                        Text("Next to the rule").tag(true); Text("Top-left corner").tag(false)
+                    }
+                }
+                Section("Alarms") {
+                    Toggle("High temperature alarm", isOn: $model.measurement.alarmHighOn)
+                    if model.measurement.alarmHighOn {
+                        Stepper(String(format: "Above %.0f °C", model.measurement.alarmHigh), value: $model.measurement.alarmHigh, in: -20...180)
+                    }
+                    Toggle("Low temperature alarm", isOn: $model.measurement.alarmLowOn)
+                    if model.measurement.alarmLowOn {
+                        Stepper(String(format: "Below %.0f °C", model.measurement.alarmLow), value: $model.measurement.alarmLow, in: -40...100)
+                    }
+                }
+                Section {
+                    Picker("View", selection: $model.fusion.mode) {
+                        ForEach(ViewMode.allCases) { Text($0.rawValue).tag($0) }
+                    }
+                    VStack(alignment: .leading) {
+                        Text("Thermal opacity \(Int(model.fusion.opacity * 100))%")
+                        Slider(value: $model.fusion.opacity, in: 0.1...1)
+                    }
+                    Button(model.fusion.calibrated ? "Recalibrate alignment…" : "Calibrate alignment…") {
+                        dismiss()
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { showFusionCalibration = true }
+                    }
+                } header: { Text("Phone camera") } footer: {
+                    Text("Picture in picture shows the phone camera in a corner (tap it to swap). Fusion blends the thermal image over the photo; Edges draws the photo's outlines over the thermal image. Calibrate the alignment once, then set the distance slider to the object's distance.")
+                }
+                calibrationSection
+                Section("Camera") {
+                    LabeledContent("Model", value: model.cameraName ?? "Not connected")
+                    LabeledContent("Serial", value: model.serial ?? "–")
+                    Text("Snapshots and recordings are in the gallery (and in Files › On My iPhone › ThermalViewer › Media). Snapshots are also copied to Photos.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+            }
+            .navigationTitle("Settings")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+            .alert("Cover the lens", isPresented: $confirmCalibration) {
+                Button("Start") { model.startCalibration(); dismiss() }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Cover the lens with something uniform (a lens cap or a piece of plastic) and keep it still for about 2 seconds.")
+            }
+        }
+    }
+
+    private var measurementSection: some View {
+        Section {
+            Picker("Material", selection: Binding(
+                get: { MeasurementSettings.materials.first { abs($0.1 - model.measurement.emissivity) < 0.001 }?.0 ?? "Custom" },
+                set: { n in if let m = MeasurementSettings.materials.first(where: { $0.0 == n }) { model.measurement.emissivity = m.1 } })) {
+                ForEach(MeasurementSettings.materials, id: \.0) { Text($0.0).tag($0.0) }
+                Text("Custom").tag("Custom")
+            }
+            Stepper(String(format: "Emissivity %.2f", model.measurement.emissivity),
+                    value: $model.measurement.emissivity, in: 0.05...1, step: 0.01)
+            Stepper(String(format: "Reflected %.0f °C", model.measurement.reflectedTemp),
+                    value: $model.measurement.reflectedTemp, in: -40...200, step: 1)
+            Stepper(String(format: "Distance %.1f m", model.measurement.distance),
+                    value: $model.measurement.distance, in: 0.1...50, step: 0.1)
+            Stepper(String(format: "Humidity %.0f %%", model.measurement.humidity),
+                    value: $model.measurement.humidity, in: 0...100, step: 5)
+            Toggle("Automatic ambient", isOn: $model.measurement.ambientAuto)
+            if !model.measurement.ambientAuto {
+                Stepper(String(format: "Ambient %.0f °C", model.measurement.ambient),
+                        value: $model.measurement.ambient, in: -40...60, step: 1)
+            }
+            Stepper(String(format: "Correction %+.1f °C", model.measurement.offset),
+                    value: $model.measurement.offset, in: -10...10, step: 0.5)
+            Toggle("Fahrenheit", isOn: $model.measurement.fahrenheit)
+        } header: { Text("Measurement") } footer: {
+            Text("Set ambient to the room or outdoor air temperature. Use Correction to match a reference thermometer.")
+        }
+    }
+
+    private var calibrationSection: some View {
+        Section {
+            Text(model.factoryStatus)
+            Text(model.calibrationInfo)
+            if model.hasLensCalibration {
+                Toggle("Use lens-cover calibration", isOn: $model.settings.useLensCalibration)
+            }
+            if model.calibrating {
+                ProgressView(value: model.calibrationProgress) { Text("Calibrating – keep the lens covered") }
+            } else {
+                Button("Calibrate with lens cover…") { confirmCalibration = true }
+                    .disabled(model.serial == nil)
+            }
+            if model.hasLensCalibration {
+                Button("Clear lens-cover calibration", role: .destructive) { model.clearCalibration() }
+            }
+        } header: { Text("Calibration") } footer: {
+            Text("Optional. The factory tables work without it. A lens-cover calibration gives a cleaner image at the current sensor temperature.")
+        }
+    }
+}
