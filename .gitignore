@@ -1,0 +1,13 @@
+.DS_Store
+# build output
+ThermalViewer/.build/
+ThermalViewer/ThermalViewer.app/
+ThermalViewer/.swiftpm/
+ThermalViewerIOS/build/
+ThermalViewerIOS/ThermalViewer.xcodeproj/
+xcuserdata/
+DerivedData/
+# camera data: captures, downloaded factory tables (vendor data, never commit)
+*.raw
+*.bin
+*.p09rec
