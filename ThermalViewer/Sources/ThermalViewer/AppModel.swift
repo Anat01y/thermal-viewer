@@ -78,7 +78,10 @@ final class AppModel: ObservableObject {
         capture.onFrame = { [weak self] raw in self?.handle(raw) }
         NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
             // Finish an open recording so it gets its metadata and shows up in the gallery.
-            MainActor.assumeIsolated { self?.stopRecording(synchronously: true) }
+            MainActor.assumeIsolated {
+                self?.stopRecording(synchronously: true)
+                if let self { self.capture.queue.sync { [processor = self.processor] in processor.flushPattern() } }
+            }
         }
         capture.onFilePacket = { [weak self] words in self?.handleFilePacket(words) }
         capture.onError = { [weak self] msg in Task { @MainActor in self?.status = msg } }
@@ -91,6 +94,31 @@ final class AppModel: ObservableObject {
         }
         requestAccessAndStart()
     }
+
+    /// Vendor sensor setup (blocking USB I/O; call off the main and capture queues).
+    nonisolated static func configureSensor(locationID loc: UInt32, processor: FrameProcessor, queue: DispatchQueue) {
+        var p = [Float](repeating: 0, count: 10)
+        var n = -1
+        for attempt in 0..<3 where n != 10 {
+            if attempt > 0 { usleep(300_000) }
+            n = p09_read_nuc_param(loc, 1, &p)
+        }
+        if n == 10, let regs = SensorSetup.registers(responsivity: p[0]) {
+            let failed = regs.filter { p09_set_register(loc, Int32($0.reg), Int32($0.value)) != 0 }
+            NSLog("ThermalViewer: sensor setup k=%.4f IT=%d, %d write(s) failed", p[0], regs[1].value, failed.count)
+        } else {
+            NSLog("ThermalViewer: NUC_PARAM read failed (%ld); sensor left at defaults", n)
+        }
+        queue.async {
+            processor.onSensorPlatform = { v in
+                DispatchQueue.global(qos: .userInitiated).async { _ = p09_set_register(loc, 8, Int32(v)) }
+            }
+            processor.forceBaseReselect()
+        }
+    }
+    nonisolated(unsafe) private var lastSetupRequest: Double = 0
+    nonisolated(unsafe) private var setupLocation: UInt32?
+    nonisolated(unsafe) private var setupQueue: DispatchQueue?
 
     private func requestAccessAndStart() {
         switch AVCaptureDevice.authorizationStatus(for: .video) {
@@ -155,6 +183,19 @@ final class AppModel: ObservableObject {
                 let n = p09_read_thermometry(dev.locationID, &buf, buf.count)
                 if n <= 0 { NSLog("ThermalViewer: thermometry download failed (%ld)", n) }
                 return n > 0 ? Data(buf[0..<n]) : nil
+            }
+            let nonStat = FactoryTables.nonStationary(serial: dev.serial) {
+                var buf = [UInt8](repeating: 0, count: 65536)
+                let n = p09_read_file(dev.locationID, FactoryTables.nonStationaryFileType, &buf, buf.count)
+                return n > 0 ? Data(buf[0..<n]) : nil
+            }
+            capture.queue.async { processor.nonStationary = nonStat }
+            let wantSetup = capture.queue.sync { processor.settings.vendorSensorSetup }
+            await MainActor.run { let q = self.capture.queue; q.async { self.setupLocation = dev.locationID; self.setupQueue = q } }
+            if wantSetup {
+                Self.configureSensor(locationID: dev.locationID, processor: processor, queue: capture.queue)
+            } else {
+                capture.queue.async { processor.onSensorPlatform = nil }
             }
             let cached = FactoryTables.cachedBackground(serial: dev.serial).flatMap { FactoryTables.parseBackground($0) }
             NSLog("ThermalViewer: start %@ gain=%d cachedBases=%d", dev.serial, k == nil ? 0 : 1, cached?.count ?? -1)
@@ -296,6 +337,13 @@ final class AppModel: ObservableObject {
         }
 
         guard let processed = processor.process(raw) else { return }
+        // The camera lost or never got the vendor sensor setup (frames show power-on defaults): redo it.
+        if processed.mode == .factory, !processor.sensorConfigured, processor.settings.vendorSensorSetup,
+           let loc = setupLocation, let q = setupQueue, raw.timestamp - lastSetupRequest > 10 || raw.timestamp < lastSetupRequest {
+            lastSetupRequest = raw.timestamp
+            let p = processor
+            DispatchQueue.global(qos: .userInitiated).async { Self.configureSensor(locationID: loc, processor: p, queue: q) }
+        }
         if let path = ProcessInfo.processInfo.environment["THERMALVIEWER_DEBUG_PNG"], Int(raw.frameCounter) % 250 == 0,
            let dest = CGImageDestinationCreateWithURL(URL(fileURLWithPath: path) as CFURL, "public.png" as CFString, 1, nil) {
             CGImageDestinationAddImage(dest, processed.image, nil)

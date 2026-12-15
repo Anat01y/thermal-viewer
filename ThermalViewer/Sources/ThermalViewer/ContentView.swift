@@ -41,8 +41,11 @@ struct ContentView: View {
                         HStack { PaletteSwatch(palette: p); Text(p.rawValue) }.tag(p)
                     }
                 }
+                Picker("Noise reduction", selection: $model.settings.noiseReduction) {
+                    Text("Off").tag(0.0); Text("Low").tag(1.5); Text("Medium").tag(2.5); Text("High").tag(3.5)
+                }
                 Picker("Upscaling", selection: $model.settings.upscale) {
-                    Text("Off").tag(1); Text("×2").tag(2); Text("×4").tag(4)
+                    Text("Off").tag(1); Text("×2").tag(2); Text("×4").tag(4); Text("×8").tag(8); Text("×16").tag(16)
                 }
                 Picker("Colours", selection: $model.settings.equalize) {
                     Text("Linear").tag(false); Text("Equalised").tag(true)
@@ -61,9 +64,12 @@ struct ContentView: View {
                     ForEach(Rotation.allCases) { Text($0.label).tag($0) }
                 }
                 Toggle("Mirror", isOn: $model.settings.mirror)
-                VStack(alignment: .leading) {
-                    Text("Noise filter")
-                    Slider(value: $model.settings.temporalSmoothing, in: 0...0.9)
+                Toggle("Motion-aware frame filter", isOn: $model.settings.temporalFilter)
+                if !model.settings.temporalFilter {
+                    VStack(alignment: .leading) {
+                        Text("Frame averaging")
+                        Slider(value: $model.settings.temporalSmoothing, in: 0...0.9)
+                    }
                 }
                 Toggle("Remove stripes", isOn: $model.settings.destripe)
                 Toggle("Remove fixed pattern", isOn: $model.settings.removePattern)
@@ -217,9 +223,9 @@ struct ContentView: View {
     private var statusBar: some View {
         HStack(spacing: 16) {
             if let f = model.frame {
-                readout("Max", f.maxValue, color: .red)
-                readout("Min", f.minValue, color: .blue)
-                readout("Center", f.centerValue, color: .white)
+                if model.measurement.showMax { readout("Max", f.maxValue, color: .red) }
+                if model.measurement.showMin { readout("Min", f.minValue, color: .blue) }
+                if model.measurement.showCenter { readout("Center", f.centerValue, color: .white) }
                 if let s = spot, let v = f.value(at: s) { readout("Spot", v, color: .green) }
                 if let h = hover, let v = f.value(at: h) {
                     readout("Cursor (\(h.x),\(h.y))", v, color: .green)
@@ -264,6 +270,13 @@ struct ContentView: View {
             .help("Click to place the spot, or drag to add a point, line or box measurement.")
             Button { model.rules.removeAll(); spot = nil } label: { Label("Clear measurements", systemImage: "trash") }
                 .disabled(model.rules.isEmpty && spot == nil)
+            Toggle(isOn: Binding(
+                get: { model.measurement.showMax || model.measurement.showMin },
+                set: { model.measurement.showMax = $0; model.measurement.showMin = $0 })) {
+                Text("Min/Max")
+            }
+            .toggleStyle(.button)
+            .help("Show or hide the hottest and coldest points and their readings.")
             Picker("Palette", selection: $model.settings.palette) {
                 ForEach(Palette.allCases) { Text($0.rawValue).tag($0) }
             }

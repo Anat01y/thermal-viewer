@@ -137,9 +137,9 @@ struct ContentView: View {
 
     private func readouts(_ f: ProcessedFrame) -> some View {
         HStack(spacing: 16) {
-            reading("Max", f.maxValue, .red)
-            reading("Centre", f.centerValue, .white)
-            reading("Min", f.minValue, .cyan)
+            if model.measurement.showMax { reading("Max", f.maxValue, .red) }
+            if model.measurement.showCenter { reading("Centre", f.centerValue, .white) }
+            if model.measurement.showMin { reading("Min", f.minValue, .cyan) }
             if let s = spot, let v = f.value(at: s) { reading("Spot", v, .green) }
         }
         .padding(.vertical, 6)
@@ -162,6 +162,15 @@ struct ContentView: View {
             }
             Button { model.rules.removeAll(); spot = nil } label: { Image(systemName: "trash").padding(6) }
                 .disabled(model.rules.isEmpty && spot == nil)
+            // Hottest / coldest point on or off (markers and readings together).
+            Button {
+                let on = !(model.measurement.showMax || model.measurement.showMin)
+                model.measurement.showMax = on; model.measurement.showMin = on
+            } label: {
+                Text("Min/Max").font(.caption.bold()).padding(6)
+                    .background(model.measurement.showMax || model.measurement.showMin ? Color.accentColor.opacity(0.35) : .clear,
+                                in: RoundedRectangle(cornerRadius: 6))
+            }
             if zoom > 1 {
                 Text(String(format: "%.1f×", zoom)).font(.caption.monospacedDigit())
                     .onTapGesture { zoom = 1; zoomBase = 1 }

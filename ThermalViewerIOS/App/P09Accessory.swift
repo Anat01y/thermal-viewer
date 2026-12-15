@@ -148,6 +148,43 @@ final class P09Accessory: NSObject, StreamDelegate {
         return await setChecked(3, 5, p)
     }
 
+    /// Configuration payload (call inside `serialized`): SET [01][u32 len], then SET [02][u32 seq 1][data], then status.
+    private func sendPayload(_ sel: UInt8, _ sub: UInt8, _ data: [UInt8]) async -> Bool {
+        let n = data.count
+        write(header(sel, sub, get: false, length: 5) + Data([1, UInt8(n & 0xff), UInt8(n >> 8), 0, 0]))
+        write(header(sel, sub, get: false, length: 5 + n) + Data([2, 1, 0, 0, 0] + data))
+        return await rawGet(6, 0, timeout: 1.5)?.first == 0
+    }
+
+    /// Sensor register write (command 2148 = class 2 / sub 0x2D: u32 register, u32 value, 48 zero bytes).
+    func setRegister(_ reg: Int, _ value: Int) async -> Bool {
+        await serialized {
+            var d = [UInt8](repeating: 0, count: 56)
+            d[0] = UInt8(reg); d[4] = UInt8(value & 0xff); d[5] = UInt8((value >> 8) & 0xff)
+            return await self.sendPayload(2, 0x2D, d)
+        }
+    }
+
+    /// NUC_PARAM (command 2150 = class 2 / sub 0x2E): request u32 type, reply [01][u32 size] then [02][seq][10 x f32].
+    func readNucParam(_ type: UInt8) async -> [Float]? {
+        await serialized {
+            guard await self.sendPayload(2, 0x2E, [type, 0, 0, 0]) else { return nil }
+            guard let info = await self.rawGet(2, 0x2E, timeout: 2), info.count >= 5, info.first == 1 else { return nil }
+            let b = [UInt8](info)
+            let size = Int(b[1]) | Int(b[2]) << 8
+            var out = Data()
+            while out.count < size {
+                guard let chunk = await self.rawGet(2, 0x2E, timeout: 2), chunk.count > 5, chunk.first == 2 else { return nil }
+                out.append(chunk.dropFirst(5))
+            }
+            guard out.count >= 40 else { return nil }
+            return (0..<10).map { i in
+                Float(bitPattern: UInt32(out[out.startIndex + 4 * i]) | UInt32(out[out.startIndex + 4 * i + 1]) << 8
+                      | UInt32(out[out.startIndex + 4 * i + 2]) << 16 | UInt32(out[out.startIndex + 4 * i + 3]) << 24)
+            }
+        }
+    }
+
     /// Downloads one of the camera's files (0x0B = gain table), like the UVC path on the Mac.
     func readFile(_ type: UInt8, maxSize: Int = 1 << 20) async -> Data? {
         await serialized {

@@ -1,3 +1,4 @@
+import Accelerate
 import CoreGraphics
 import Foundation
 
@@ -23,9 +24,20 @@ struct ProcessingSettings: Equatable, Codable {
     var useLensCalibration: Bool = false
     /// Learn and remove the remaining static pixel pattern while the camera moves.
     var removePattern: Bool = true
+    /// Use the vendor's SSN (small corrections, learns big ones only while the camera turns) instead of
+    /// our learner. Meant for when the sensor registers match the factory tables.
+    var vendorSSN: Bool = false
+    /// Configure the camera's sensor registers as the vendor app does (then its exact NUC formula applies).
+    var vendorSensorSetup: Bool = true
+    /// Vendor-style spatial noise filter (3DNR SNF) on the displayed image (temperatures are not affected).
+    var spatialFilter: Bool = true
+    /// Spatial filter window in multiples of the measured pixel noise.
+    var spatialStrength: Double = 2.5
+    /// Vendor-style temporal noise filter (3DNR TNF) on the measured values.
+    var temporalFilter: Bool = true
     /// Smallest automatic display span, in counts (about 25 counts per °C).
     var minimumSpan: Double = 50
-    /// Display upscaling (1 = off, 2, 4): bicubic interpolation of the temperature field before colouring.
+    /// Display upscaling (1 = off, 2, 4, 8, 16): bicubic interpolation of the temperature field before colouring.
     var upscale: Int = 4
     /// Colour distribution: linear in temperature, or histogram-equalised (more detail in busy scenes).
     var equalize: Bool = false
@@ -56,6 +68,16 @@ struct ProcessingSettings: Equatable, Codable {
         highlight = (try? c.decode(HighlightMode.self, forKey: .highlight)) ?? d.highlight
         highlightLow = (try? c.decode(Double.self, forKey: .highlightLow)) ?? d.highlightLow
         highlightHigh = (try? c.decode(Double.self, forKey: .highlightHigh)) ?? d.highlightHigh
+        vendorSSN = (try? c.decode(Bool.self, forKey: .vendorSSN)) ?? d.vendorSSN
+        vendorSensorSetup = (try? c.decode(Bool.self, forKey: .vendorSensorSetup)) ?? d.vendorSensorSetup
+        spatialFilter = (try? c.decode(Bool.self, forKey: .spatialFilter)) ?? d.spatialFilter
+        spatialStrength = (try? c.decode(Double.self, forKey: .spatialStrength)) ?? d.spatialStrength
+        temporalFilter = (try? c.decode(Bool.self, forKey: .temporalFilter)) ?? d.temporalFilter
+    }
+    /// Noise reduction level for the UI: 0 = off, else spatial window in noise multiples.
+    var noiseReduction: Double {
+        get { spatialFilter ? spatialStrength : 0 }
+        set { spatialFilter = newValue > 0; if newValue > 0 { spatialStrength = newValue } }
     }
 }
 
@@ -122,7 +144,7 @@ final class FrameProcessor: @unchecked Sendable {
     var measurement = MeasurementSettings()
     private var fpaFiltered: Float?
     private var currentBase = -1
-    /// Position in the base list (fractional = blend of two neighbours), found from the image itself.
+    /// Fitted scale of the offset table's fine pattern (see factoryCorrect).
     private var baseX: Float?
     private var framesSinceSearch = 0
     private(set) var lastMode: CorrectionMode = .none
@@ -137,14 +159,71 @@ final class FrameProcessor: @unchecked Sendable {
     private var residual: [Float]?
     private var motionRef: [Float]?
     private(set) var residualLearnedFrames = 0
+    // Vendor silent-shutterless (SSN) state: small static correction (+-3), previous SSN input,
+    // fraction of pixels that changed at the last SSN step, update counters, FPA at the last reset.
+    // Vendor path (sensor registers configured as the vendor app does): cavity temperature history,
+    // selected base, cavity value at the last selection, smoothed per-column blind offsets.
+    private var cavHistory: [Int] = []
+    private var cavRejected = 0
+    /// File 0x0A coefficients (see FactoryTables.nonStationary); nil = no level compensation (offset 5000).
+    var nonStationary: [Double]?
+    private var lastCavC: Float = 0
+    // Warm-up speed (degC/min) as the vendor estimates it.
+    private var speedLastCav: Float?, speedLastT: Double = 0, speedSample: Float = 0, speedStarted = false
+    private var speedRing: [Float] = []
+    private var vendorBase = -1
+    private var vendorBaseCav = 0
+    private var vendorColOff: [Float]?
+    /// Called (on the processing queue) when the vendor path selects another base: the camera's register 8
+    /// must then be set to the base's platform value, as the vendor app does.
+    var onSensorPlatform: ((Int) -> Void)?
+    /// Select the base again on the next frame (and report its platform value): after (re)configuring the sensor.
+    func forceBaseReselect() { vendorBase = -1 }
+    /// True when the last frame was corrected with the vendor formula (camera registers configured).
+    private(set) var sensorConfigured = false
+    private var ssnStatic: [Float]?
+    private var ssnPrev: [Int32]?
+    private var ssnChangedFraction: Float = 0
+    private var ssnFrame = 0, ssnStaticUpdates = 0, ssnMotionUpdates = 0
+    private var ssnResetFPA: Float?
+    private var gyroMoving = false
+    private var temporalPrev: [Float]?
+    private var temporalNoise: Float = 5
     /// Camera whose learned pattern is loaded/saved (Application Support/ThermalViewer/Factory/<serial>_pattern.bin).
     var patternSerial: String? {
         didSet {
             guard patternSerial != oldValue else { return }
-            residual = patternSerial.flatMap { FactoryTables.loadPattern(serial: $0, count: w * h) }
+            // Keep what was learned for the previous camera before switching (camera swap).
+            if let old = oldValue { flushPattern(serial: patternKey(old, vendor: patternVendor)) }
+            residual = patternSerial.flatMap { FactoryTables.loadPattern(serial: patternKey($0, vendor: patternVendor), count: w * h) }
             residualLearnedFrames = residual == nil ? 0 : 100
+            unsavedLearnedFrames = 0
             motionRef = nil
+            ssnStatic = nil; ssnPrev = nil; ssnResetFPA = nil; temporalPrev = nil
         }
+    }
+    /// The pattern left after the vendor-path correction (sensor registers configured) differs from the one after
+    /// the default-register correction, so each is learned and saved separately (<serial>_v for the vendor path).
+    private var patternVendor = false
+    private func patternKey(_ serial: String, vendor: Bool) -> String { vendor ? serial + "_v" : serial }
+    private func selectPattern(vendor: Bool) {
+        guard vendor != patternVendor else { return }
+        if let sn = patternSerial { flushPattern(serial: patternKey(sn, vendor: patternVendor)) }
+        patternVendor = vendor
+        residual = patternSerial.flatMap { FactoryTables.loadPattern(serial: patternKey($0, vendor: vendor), count: w * h) }
+        residualLearnedFrames = residual == nil ? 0 : 100
+        unsavedLearnedFrames = 0
+        motionRef = nil
+        ssnStatic = nil; ssnPrev = nil; ssnResetFPA = nil
+    }
+    /// Learned frames not yet written to disk.
+    private var unsavedLearnedFrames = 0
+    /// Write the learned pattern now if anything new was learned (call on disconnect, background, quit).
+    func flushPattern(serial: String? = nil) {
+        guard persistPattern, unsavedLearnedFrames > 0, let sn = serial ?? patternSerial.map({ patternKey($0, vendor: patternVendor) }),
+              let r = residual else { return }
+        FactoryTables.savePattern(r, serial: sn)
+        unsavedLearnedFrames = 0
     }
     /// Save the learned pattern to disk (off for gallery playback and export, which must not touch the live camera's file).
     var persistPattern = true
@@ -160,6 +239,9 @@ final class FrameProcessor: @unchecked Sendable {
         framesSinceSearch = 0
         agcLow = nil
         agcHigh = nil
+        ssnStatic = nil; ssnPrev = nil; ssnResetFPA = nil; temporalPrev = nil
+        cavHistory = []; cavRejected = 0; vendorBase = -1; vendorColOff = nil
+        speedLastCav = nil; speedStarted = false; speedRing = []
     }
 
     func process(_ raw: RawFrame) -> ProcessedFrame? {
@@ -177,8 +259,14 @@ final class FrameProcessor: @unchecked Sendable {
         fpaFiltered = fpa
 
         let mode: CorrectionMode
-        if let cal = calibration, settings.useLensCalibration || factoryBases == nil {
+        // A lens calibration only fits frames taken with the sensor registers it was made with (the vendor setup
+        // changes the integration time and the response); otherwise use the factory path.
+        if let cal = calibration, settings.useLensCalibration || factoryBases == nil,
+           factoryBases == nil || Self.sameSensorSetup(cal, raw) {
             mode = .lensCover
+            let configured = Self.sensorConfigured(raw)
+            // Under the vendor setup the factory output is 8x raw / 4 = 2 counts per raw count (else 1).
+            let scale: Float = configured && factoryBases != nil ? 2 : 1
             // Blind-row drift, as in the original TEC_RefLine_Process: per column median of the
             // reference rows, then the mean of values within 30 counts of it. Only the global level
             // is used: the original also removes the per-column part, but only after applying the
@@ -196,7 +284,7 @@ final class FrameProcessor: @unchecked Sendable {
                 for c in 0..<w {
                     let ri = (y0 + r) * rw + x0 + c
                     let k = gain?[r * w + c] ?? 1
-                    img[r * w + c] = (Float(raw.words[ri]) - cal.reference[ri] - g) * k + cal.imageLevel
+                    img[r * w + c] = (Float(raw.words[ri]) - cal.reference[ri] - g) * k * scale + cal.imageLevel
                 }
             }
             if settings.repairBadPixels { repairBadPixels(&img, bad: cal.badPixels) }
@@ -205,7 +293,9 @@ final class FrameProcessor: @unchecked Sendable {
             // gain, so only the level differs. Take it from the factory correction of this frame (robust mean).
             if let bases = factoryBases, let k = gain {
                 var fac = [Float](repeating: 0, count: w * h)
-                factoryCorrect(raw, bases: bases, gain: k, fpa: fpa, into: &fac)
+                if configured { vendorCorrect(raw, bases: bases, gain: k, into: &fac) }
+                else { factoryCorrect(raw, bases: bases, gain: k, fpa: fpa, into: &fac) }
+                sensorConfigured = configured
                 var diff = (0..<(w * h)).map { fac[$0] - img[$0] }
                 let shift = Self.trimmedMean(&diff, window: 60)
                 for i in 0..<img.count { img[i] += shift }
@@ -214,7 +304,15 @@ final class FrameProcessor: @unchecked Sendable {
         } else if let bases = factoryBases, let k = gain {
             mode = .factory
             radiometric = true
-            factoryCorrect(raw, bases: bases, gain: k, fpa: fpa, into: &img)
+            if Self.sensorConfigured(raw) {
+                vendorCorrect(raw, bases: bases, gain: k, into: &img)
+                sensorConfigured = true
+                selectPattern(vendor: true)
+            } else {
+                factoryCorrect(raw, bases: bases, gain: k, fpa: fpa, into: &img)
+                selectPattern(vendor: false)
+                sensorConfigured = false
+            }
             if settings.destripe { destripe(&img) }
         } else {
             mode = .none
@@ -230,22 +328,159 @@ final class FrameProcessor: @unchecked Sendable {
             for r in 0..<h { for c in 0..<w { img[r * w + c] += level - colMed[c] } }
         }
 
-        if settings.removePattern && mode != .none { removeStaticPattern(&img) }
+        if settings.removePattern && mode != .none {
+            if settings.vendorSSN {
+                gyroMoving = Self.gyroMoving(raw)
+                removeStaticPattern(&img, fpa: fpa)
+            } else if sensorConfigured {
+                learnFlatPattern(&img)
+            } else {
+                learnStaticPattern(&img)
+            }
+        }
+        if settings.temporalFilter && mode != .none { temporalFilter(&img) }
 
         let measure = img
-        // Temporal smoothing (exponential moving average), display only.
-        let a = Float(min(max(settings.temporalSmoothing, 0), 0.95))
+        // Temporal smoothing (exponential moving average), display only. Not on top of the vendor temporal filter:
+        // it has no motion detection, and stacked on it moving edges trail (4-6x the error of the filter alone).
+        let a = settings.temporalFilter ? 0 : Float(min(max(settings.temporalSmoothing, 0), 0.95))
         if a > 0, var prev = smoothed, prev.count == img.count {
             for i in 0..<img.count { prev[i] = prev[i] * a + img[i] * (1 - a) }
             img = prev
         }
         smoothed = img
+        if settings.spatialFilter && mode != .none {
+            // Window scaled to this camera's pixel noise (vendor fixed ~4 counts; camera B is noisier).
+            let noise = Self.pixelNoise(img, w: w, h: h)
+            img = Self.sigmaFilter(img, w: w, h: h, sigma: max(4, Float(settings.spatialStrength) * noise))
+        }
 
         lastMode = mode
         let (oriented, ow, oh) = orient(img, width: w, height: h)
         let (orientedMeasure, _, _) = orient(measure, width: w, height: h)
-        return render(oriented, measure: orientedMeasure, width: ow, height: oh, raw: raw, mode: mode, fpa: fpa,
+        return render(oriented, measure: orientedMeasure, width: ow, height: oh, raw: raw, mode: mode,
+                      fpa: radiometric && sensorConfigured ? lastCavC : fpa,
                       radiometric: radiometric)
+    }
+
+    /// Vendor NUC_NonStbComp_Process plus the delta-matrix mean: 500 + VoCompVal, truncated, where
+    /// VoCompVal = (mBase >> 2) - speedVo - VoDrift(cav); VoDrift = e2 cav^2 + e1 cav + e0 (file 0x0A, per base);
+    /// speedVo = poly4(cav) * speed / 5, speed = cavity warming rate in degC/min (sampled every 10 s, mean over
+    /// 3000 frames, 6000 when slow). Returns 0 without the file (then the level is not compensated).
+    private func levelCompensation(base: FactoryNUC.Base, baseIndex: Int, cavF4: Int, time: Double) -> Float {
+        let cav = Float(cavF4) / 200
+        lastCavC = cav
+        guard let e = nonStationary, e.count >= 149, baseIndex * 4 + 3 < 144 else { return 0 }
+        // warming speed
+        if let lc = speedLastCav {
+            if abs(cav - lc) > 0.5 || time - speedLastT > 10 {
+                let dt = max(time - speedLastT, 0.04)
+                let ori = Float(Double(cav - lc) * 60 / dt)
+                if !(speedStarted && ori - speedSample > 5) { speedSample = ori }
+                speedStarted = true
+                speedLastCav = cav; speedLastT = time
+            }
+        } else { speedLastCav = cav; speedLastT = time }
+        var speed: Float = 0
+        if speedStarted {
+            speedRing.append(speedSample)
+            let n = (speedRing.count > 0 && (speedRing.reduce(0, +) / Float(speedRing.count)) > 0.1) ? 3000 : 6000
+            if speedRing.count > 6000 { speedRing.removeFirst(speedRing.count - 6000) }
+            let tail = speedRing.suffix(n)
+            speed = tail.reduce(0, +) / Float(tail.count)
+        }
+        let c = Double(cav), k = baseIndex * 4
+        let drift = e[k + 2] * c * c + e[k + 1] * c + e[k]
+        let sv = (((e[144] * c + e[145]) * c + e[146]) * c + e[147]) * c + e[148]
+        let speedVo = sv * Double(speed) / 5
+        var sum = 0.0
+        for i in 0..<(96 * 96) { sum += Double(base.offset[i]) }
+        let mBase = Int(sum / Double(96 * 96))
+        return Float(Int(500 + Double(mBase >> 2) - speedVo - drift))
+    }
+
+    /// The camera reports its sensor registers in metadata row 120 (word 3 Vref, word 10 integration time,
+    /// word 15 IC). Power-on defaults are 19/118/7; the vendor app sets 16/~75-78/5.
+    /// Whether the calibration's frames had the same integration time and IC register as this frame.
+    static func sameSensorSetup(_ cal: Calibration, _ raw: RawFrame) -> Bool {
+        let m = 120 * FrameLayout.width
+        guard cal.reference.count > m + 15 else { return true }
+        return Int(cal.reference[m + 10].rounded()) == Int(raw.words[m + 10])
+            && Int(cal.reference[m + 15].rounded()) == Int(raw.words[m + 15])
+    }
+
+    static func sensorConfigured(_ raw: RawFrame) -> Bool {
+        let m = 120 * FrameLayout.width
+        let it = raw.words[m + 10], ic = raw.words[m + 15]
+        return ic == 5 && it >= 40 && it < 110
+    }
+
+    /// Cavity temperature (degC x 50) from metadata row 120 word 1, as the vendor reads it.
+    static func cavity50(_ raw: RawFrame) -> Int {
+        let v = Int(raw.words[120 * FrameLayout.width + 1])
+        return v >= 0x2000 ? 0x2000 - v : v
+    }
+
+    /// Factory correction exactly as the vendor's NUC_SHUTLESS_Process (libifrnuc), for a camera whose sensor
+    /// registers were set as the vendor app sets them (then the tables are at 8x raw):
+    /// base = highest table at or below the cavity temperature (re-selected after 0.2 degC change);
+    /// cavF4 = 4 x 32-sample mean of the cavity temperature; dB = trunc(alpha * (cavF4 - 4 T) * tempDiff / 65536);
+    /// r = 8 raw - B - dB (96 x 116); blind rows 0-6: v = 5000 + r/4, colRef = per column median then mean within 30,
+    /// mCompRef = mean(colRef) - 5000, column offsets colRef - mean (smoothed over frames);
+    /// out = 5000 + (r - 4 mCompRef) * K / 4 - colOff.
+    private func vendorCorrect(_ raw: RawFrame, bases: [FactoryNUC.Base], gain: [Float], into out: inout [Float]) {
+        let cav = Self.cavity50(raw)
+        // Spike rejection (vendor: > 0.4 degC from the last sample). A real step (stream paused while the camera
+        // warmed or cooled) would otherwise be rejected forever: accept it after 5 frames in a row and restart.
+        if let last = cavHistory.last, abs(cav - last) > 20 {
+            cavRejected += 1
+            if cavRejected >= 5 { cavHistory = [cav]; cavRejected = 0 } else { cavHistory.append(last) }
+        } else { cavHistory.append(cav); cavRejected = 0 }
+        if cavHistory.count > 32 { cavHistory.removeFirst(cavHistory.count - 32) }
+        let cavF4 = cavHistory.reduce(0, +) * 4 / cavHistory.count
+        let cavF = cavF4 / 4
+        if vendorBase < 0 || abs(cavF - vendorBaseCav) >= 10 {
+            var idx = 0
+            for (i, b) in bases.enumerated() where b.temp <= cavF { idx = i }
+            vendorBaseCav = cavF
+            if idx != vendorBase {
+                if vendorBase >= 0 { speedLastCav = Float(cavF) / 50; speedLastT = raw.timestamp }
+                vendorBase = idx
+                onSensorPlatform?(bases[idx].platform)
+            }
+        }
+        let base = bases[vendorBase]
+        currentBase = vendorBase
+        let dF = Float(cavF4 - 4 * base.temp), td = Float(base.tempDiff)
+        let rows = base.offset.count / w
+        var r = [Float](repeating: 0, count: base.offset.count)
+        for row in 0..<rows {
+            let rr = row < h ? y0 + row : FrameLayout.blindRows.lowerBound + (row - h)
+            for c in 0..<w {
+                let i = row * w + c
+                let a = base.alpha.isEmpty ? 0 : base.alpha[i]
+                let dB = (a * dF * td / 65536).rounded(.towardZero)
+                r[i] = 8 * Float(raw.words[rr * rw + x0 + c]) - base.offset[i] - dB
+            }
+        }
+        var colRef = [Float](repeating: 0, count: w)
+        var col = [Float](repeating: 0, count: 7)
+        for c in 0..<w {
+            for k in 0..<7 { col[k] = 5000 + (r[(h + k) * w + c] / 4).rounded(.down) }
+            colRef[c] = Self.trimmedMean(&col, window: 30)
+        }
+        let refMean = colRef.reduce(0, +) / Float(w)
+        let nucOffset = 5000 + levelCompensation(base: base, baseIndex: vendorBase, cavF4: cavF4, time: raw.timestamp)
+        let mComp = refMean - 5000
+        var colOff = colRef.map { $0 - refMean }
+        if let prev = vendorColOff { for c in 0..<w { colOff[c] = (83 * prev[c] + 45 * colOff[c]) / 128 } }
+        vendorColOff = colOff
+        for row in 0..<h {
+            for c in 0..<w {
+                let i = row * w + c
+                out[i] = nucOffset + (r[i] - 4 * mComp) * gain[i] / 4 - colOff[c]
+            }
+        }
     }
 
     /// Shutterless correction with the factory tables, following the original NUC_SHUTLESS_Process:
@@ -254,34 +489,23 @@ final class FrameProcessor: @unchecked Sendable {
     /// out = 5000 + ((r - G) * K - colRef) / 4.
     private func factoryCorrect(_ raw: RawFrame, bases: [FactoryNUC.Base], gain: [Float], fpa: Float,
                                 into img: inout [Float]) {
-        // Which offset table fits is not reliably given by the FPA temperature: on some units the best
-        // match is a table labelled tens of degrees lower. So the base is chosen from the image itself:
-        // the (blended) table that leaves the least pixel-scale pattern. Re-checked every 2 s and smoothed.
+        // The table for the FPA temperature has the right shape and level, but on these cameras the sensor's
+        // actual fine pattern is weaker than the table's (best fit ~0.85-0.9 of it, below even the coldest table),
+        // so subtracting the table as is leaves grain (worst on camera B). Keep the table's smooth part (3x3 mean)
+        // and scale only its fine part by a factor fitted from the image; re-fitted every 2 s and smoothed.
+        let pos = basePosition(forFPA50: fpa * 50, bases: bases)
+        let bf = blendedBase(bases, at: pos)
+        let lf = Self.box3(bf, width: w, imageRows: h)
         framesSinceSearch += 1
         if baseX == nil || framesSinceSearch >= 50 {
             framesSinceSearch = 0
-            let found = bestBasePosition(raw, bases: bases, gain: gain)
-            baseX = baseX.map { abs($0 - found) > 3 ? found : $0 * 0.7 + found * 0.3 } ?? found
+            let found = bestPatternScale(raw, fine: bf, smooth: lf, gain: gain)
+            baseX = baseX.map { abs($0 - found) > 0.15 ? found : $0 * 0.7 + found * 0.3 } ?? found
         }
-        // Fine (pixel-scale) pattern from the best-fitting table; large-scale shape (3x3 average of the
-        // difference) from the table matching the FPA temperature, which gets gradients right.
-        let bb = blendedBase(bases, at: baseX ?? 0)
-        let bf = blendedBase(bases, at: basePosition(forFPA50: fpa * 50, bases: bases))
-        let rowsB = bb.count / w
-        var diff = [Float](repeating: 0, count: bb.count)
-        for i in 0..<diff.count { diff[i] = bf[i] - bb[i] }
-        var b = bb
-        for row in 0..<rowsB {
-            let lo = row < h ? 0 : h, hi = row < h ? h - 1 : rowsB - 1   // keep image and blind rows apart
-            for c in 0..<w {
-                var sum: Float = 0, n: Float = 0
-                for rr in max(lo, row - 1)...min(hi, row + 1) {
-                    for cc in max(0, c - 1)...min(w - 1, c + 1) { sum += diff[rr * w + cc]; n += 1 }
-                }
-                b[row * w + c] += sum / n
-            }
-        }
-        currentBase = Int(baseX ?? 0)
+        let scale = baseX ?? 1
+        var b = lf
+        for i in 0..<b.count { b[i] += scale * (bf[i] - lf[i]) }
+        currentBase = Int(pos)
         let blindRows = FrameLayout.blindRows.count       // 19 (rows 100..118)
         var colRef = [Float](repeating: 0, count: w)
         var col = [Float](repeating: 0, count: blindRows)
@@ -327,20 +551,34 @@ final class FrameProcessor: @unchecked Sendable {
         return Float(bases.count - 1)
     }
 
-    /// Fractional base index minimising the pixel-scale residual pattern (column offsets removed),
+    /// 3x3 mean of a 96 x 116 table, keeping image rows and blind rows apart.
+    static func box3(_ t: [Float], width w: Int, imageRows h: Int) -> [Float] {
+        let rows = t.count / w
+        var out = t
+        for row in 0..<rows {
+            let lo = row < h ? 0 : h, hi = row < h ? h - 1 : rows - 1
+            for c in 0..<w {
+                var sum: Float = 0, n: Float = 0
+                for rr in max(lo, row - 1)...min(hi, row + 1) {
+                    for cc in max(0, c - 1)...min(w - 1, c + 1) { sum += t[rr * w + cc]; n += 1 }
+                }
+                out[row * w + c] = sum / n
+            }
+        }
+        return out
+    }
+
+    /// Scale of the table's fine part that leaves the least pixel-scale pattern (column offsets removed),
     /// measured as the median |pixel - mean of its 4 neighbours| on a subsampled grid.
-    private func bestBasePosition(_ raw: RawFrame, bases: [FactoryNUC.Base], gain: [Float]) -> Float {
-        guard bases.count > 1 else { return 0 }
+    private func bestPatternScale(_ raw: RawFrame, fine bf: [Float], smooth lf: [Float], gain: [Float]) -> Float {
         var r = [Float](repeating: 0, count: w * h)
         var colMed = [Float](repeating: 0, count: h)
         var res = [Float](); res.reserveCapacity(w * h / 4)
-        func cost(_ x: Float) -> Float {
-            let i0 = min(Int(x), bases.count - 2), t = x - Float(i0)
-            let b0 = bases[i0].offset, b1 = bases[i0 + 1].offset
+        func cost(_ s: Float) -> Float {
             for row in 0..<h {
                 for c in 0..<w {
                     let i = row * w + c
-                    let bv = b0[i] * (1 - t) + b1[i] * t
+                    let bv = lf[i] + s * (bf[i] - lf[i])
                     r[i] = (4 * Float(raw.words[(y0 + row) * rw + x0 + c]) - bv) * gain[i] / 4
                 }
             }
@@ -360,13 +598,12 @@ final class FrameProcessor: @unchecked Sendable {
             res.sort()
             return res[res.count / 2]
         }
-        let last = Float(bases.count - 1)
-        var best: Float = 0, bestCost = Float.greatestFiniteMagnitude
-        for x in stride(from: Float(0), through: last, by: 0.5) {
-            let c = cost(x); if c < bestCost { bestCost = c; best = x }
+        var best: Float = 1, bestCost = Float.greatestFiniteMagnitude
+        for s in stride(from: Float(0.5), through: 1.3, by: 0.05) {
+            let c = cost(s); if c < bestCost { bestCost = c; best = s }
         }
-        for x in stride(from: max(0, best - 0.4), through: min(last, best + 0.4), by: 0.1) {
-            let c = cost(x); if c < bestCost { bestCost = c; best = x }
+        for s in stride(from: best - 0.04, through: best + 0.04, by: 0.01) {
+            let c = cost(s); if c < bestCost { bestCost = c; best = s }
         }
         return best
     }
@@ -374,7 +611,23 @@ final class FrameProcessor: @unchecked Sendable {
     /// Scene-based removal of the static pixel pattern the offset tables leave: while the scene moves, the
     /// pixel-scale high-pass of the image averages to zero except for the fixed pattern, which is learned
     /// slowly (edges excluded) and subtracted. No learning while the view is still, so nothing burns in.
-    private func removeStaticPattern(_ img: inout [Float]) {
+    /// Camera motion from the gyro samples the P09 puts in metadata row 122 (word 10 = valid flag,
+    /// words 11-58 = 16 x (x, y, z) Int16), classified as in the vendor's Gyrodataprocessing:
+    /// |sum x| + |sum y| + |sum z| above 45000 means the camera is turning.
+    static func gyroMoving(_ raw: RawFrame) -> Bool {
+        let base = 122 * FrameLayout.width
+        guard raw.words.count > base + 59, raw.words[base + 10] == 1 else { return false }
+        var sx = 0, sy = 0, sz = 0
+        for k in 0..<16 {
+            sx += Int(Int16(bitPattern: raw.words[base + 11 + 3 * k]))
+            sy += Int(Int16(bitPattern: raw.words[base + 12 + 3 * k]))
+            sz += Int(Int16(bitPattern: raw.words[base + 13 + 3 * k]))
+        }
+        return abs(sx) + abs(sy) + abs(sz) > 45000
+    }
+
+    /// Our scene-based learner: absolute 3x3 high-pass target, moving average while the scene moves.
+    private func learnStaticPattern(_ img: inout [Float]) {
         let n = w * h
         var hp = [Float](repeating: 0, count: n)
         for r in 1..<(h - 1) {
@@ -405,7 +658,9 @@ final class FrameProcessor: @unchecked Sendable {
             residualLearnedFrames += 1
             let a: Float = residualLearnedFrames < 50 ? 0.06 : 0.02
             for i in 0..<n where abs(hp[i]) < 25 { residual![i] += a * (hp[i] - residual![i]) }
-            if persistPattern, residualLearnedFrames % 250 == 0, let sn = patternSerial { FactoryTables.savePattern(residual!, serial: sn) }
+            unsavedLearnedFrames += 1
+            // Save often: short sessions (camera swaps on the phone) used to lose everything learned.
+            if unsavedLearnedFrames >= 50 { flushPattern() }
         } else if motionRef == nil {
             motionRef = small
         }
@@ -419,6 +674,230 @@ final class FrameProcessor: @unchecked Sendable {
         }
         res.sort()
         lastPixelNoise = res[res.count / 2]
+    }
+
+    /// Pixel pattern left after the vendor-path correction (camera B: ~6 counts rms, A: ~3.5; white, and the same in
+    /// every session and scene). Learned from flat parts of the image, where the scene has no pixel-scale detail,
+    /// so it also learns while the camera is still: residual += a * highpass(img - residual) where the 5x5-smoothed
+    /// image is flat (gradient < 3 counts/pixel), the high-pass is small and not part of a thin line. Fast until
+    /// ~100 frames are learned, then slow (time constant ~8 s) so a still textured scene is not burned in.
+    /// Saved per camera. All pixels including the border are learned (mirrored neighbours).
+    private func learnFlatPattern(_ img: inout [Float]) {
+        let n = w * h
+        if residual == nil || residual!.count != n { residual = [Float](repeating: 0, count: n); residualLearnedFrames = 0 }
+        var y = img
+        for i in 0..<n { y[i] -= residual![i] }
+        // 5x5 box blur (edge-clamped) for the flatness test
+        var s = [Float](repeating: 0, count: n)
+        for r in 0..<h {
+            for c in 0..<w {
+                var acc: Float = 0
+                for dr in -2...2 {
+                    let rr = min(max(r + dr, 0), h - 1)
+                    for dc in -2...2 { acc += y[rr * w + min(max(c + dc, 0), w - 1)] }
+                }
+                s[r * w + c] = acc / 25
+            }
+        }
+        // Mirrored neighbours (-1 -> 1, w -> w-2), so the border is learned too; clamping (edge pixel = its own
+        // neighbour) made every border speck look like a line and left a grainy 1-pixel frame.
+        @inline(__always) func at(_ a: [Float], _ r: Int, _ c: Int) -> Float {
+            let rr = r < 0 ? -r : (r >= h ? 2 * h - 2 - r : r), cc = c < 0 ? -c : (c >= w ? 2 * w - 2 - c : c)
+            return a[rr * w + cc]
+        }
+        var hp = [Float](repeating: 0, count: n)
+        for r in 0..<h {
+            for c in 0..<w {
+                hp[r * w + c] = y[r * w + c] - (at(y, r, c - 1) + at(y, r, c + 1) + at(y, r - 1, c) + at(y, r + 1, c)) * 0.1875
+                    - (at(y, r - 1, c - 1) + at(y, r - 1, c + 1) + at(y, r + 1, c - 1) + at(y, r + 1, c + 1)) * 0.0625
+            }
+        }
+        let a: Float = residualLearnedFrames < 100 ? 0.05 : 0.005
+        for r in 0..<h {
+            for c in 0..<w {
+                let i = r * w + c
+                let g = max(abs(at(s, r, c + 1) - at(s, r, c - 1)), abs(at(s, r + 1, c) - at(s, r - 1, c))) / 2
+                let v = hp[i]
+                guard g < 3, abs(v) < 25 else { continue }
+                // Thin lines (edges, wires) keep their high-pass along the line; a lone pixel's does not.
+                let line = max(max(abs(at(hp, r - 1, c) + v + at(hp, r + 1, c)), abs(at(hp, r, c - 1) + v + at(hp, r, c + 1))),
+                               max(abs(at(hp, r - 1, c - 1) + v + at(hp, r + 1, c + 1)),
+                                   abs(at(hp, r - 1, c + 1) + v + at(hp, r + 1, c - 1)))) / 3
+                if line < 0.6 * abs(v) { residual![i] += a * v }
+            }
+        }
+        var sum: Float = 0
+        for i in 0..<n { sum += residual![i] }
+        let mean = sum / Float(n)
+        for i in 0..<n { residual![i] -= mean; img[i] -= residual![i] }
+        residualLearnedFrames += 1
+        unsavedLearnedFrames += 1
+        if unsavedLearnedFrames >= 250 { flushPattern() }
+        var res = [Float](); res.reserveCapacity(n / 4)
+        for r in stride(from: 2, to: h - 2, by: 2) {
+            for c in stride(from: 2, to: w - 2, by: 2) {
+                let i = r * w + c
+                res.append(abs(img[i] - (img[i - 1] + img[i + 1] + img[i - w] + img[i + w]) / 4))
+            }
+        }
+        res.sort()
+        lastPixelNoise = res[res.count / 2]
+    }
+
+    /// Scene-based removal of the remaining pixel pattern, a port of the vendor's silent shutterless NUC
+    /// (libifrnuc IFR_SlientShutterlessNUC_Tem). Every 3rd frame each pixel is nudged towards its 4 neighbours,
+    /// using only edges smaller than a threshold, with the vendor's integer steps (Q7, so differences under
+    /// ~2 counts teach nothing and real texture survives). Still camera: thr 5, rate 16, into a small
+    /// correction clamped to +-3 counts. Camera turning (gyro) and >= 70 % of pixels changed: thr 20, rate 32,
+    /// only across neighbours that changed, into the main correction clamped to +-63 counts (saved per camera).
+    /// Both are periodically high-passed; everything resets when the sensor temperature moves 5 degC.
+    private func removeStaticPattern(_ img: inout [Float], fpa: Float) {
+        let n = w * h
+        if residual == nil || residual!.count != n { residual = [Float](repeating: 0, count: n) }
+        if ssnStatic == nil { ssnStatic = [Float](repeating: 0, count: n) }
+        if let f0 = ssnResetFPA {
+            if abs(fpa - f0) >= 5 {
+                residual = [Float](repeating: 0, count: n); ssnStatic = [Float](repeating: 0, count: n)
+                ssnPrev = nil; ssnResetFPA = fpa; residualLearnedFrames = 0; unsavedLearnedFrames = 1
+            }
+        } else { ssnResetFPA = fpa }
+        // Apply the current correction (residual is stored as the pattern to subtract).
+        for i in 0..<n { img[i] += ssnStatic![i] - residual![i] }
+        ssnFrame += 1
+        if ssnFrame % 3 == 0 {
+            let x = img.map { Int32($0.rounded()) }
+            if let prev = ssnPrev, prev.count == n {
+                let motion = gyroMoving && ssnChangedFraction >= 0.7
+                var changed = [Bool](repeating: false, count: n)
+                var count = 0
+                for i in 0..<n where abs(x[i] - prev[i]) > 5 { changed[i] = true; count += 1 }
+                let thr: Int32 = motion ? 20 : 5, lr: Int32 = motion ? 32 : 16
+                var delta = [Int32](repeating: 0, count: n)   // Q7 counts
+                for r in 1..<(h - 1) {
+                    for c in 1..<(w - 1) {
+                        let i = r * w + c
+                        var sum: Int32 = 0
+                        for j in [i - 1, i + 1, i - w, i + w] {
+                            let d = x[i] - x[j]
+                            if abs(d) <= thr && (!motion || changed[j]) { sum += d; delta[j] += (d * lr) / 32 }
+                        }
+                        delta[i] -= (min(max(sum, -thr), thr) * lr) / 32
+                    }
+                }
+                if motion {
+                    for i in 0..<n { residual![i] = min(max(residual![i] - Float(delta[i]) / 128, -63), 63) }
+                    ssnStatic = [Float](repeating: 0, count: n)
+                    ssnMotionUpdates += 1
+                    if ssnMotionUpdates % 101 == 0 { residual = Self.ssnHighPass(residual!, w: w, h: h) }
+                    residualLearnedFrames += 1
+                    unsavedLearnedFrames += 1
+                    if unsavedLearnedFrames >= 50 { flushPattern() }
+                } else {
+                    for i in 0..<n { ssnStatic![i] = min(max(ssnStatic![i] + Float(delta[i]) / 128, -3), 3) }
+                    ssnStaticUpdates += 1
+                    if ssnStaticUpdates % 51 == 0 { ssnStatic = Self.ssnHighPass(ssnStatic!, w: w, h: h) }
+                }
+                ssnChangedFraction = Float(count) / Float(n)
+            }
+            ssnPrev = x
+        }
+        var res = [Float](); res.reserveCapacity(n / 4)
+        for r in stride(from: 2, to: h - 2, by: 2) {
+            for c in stride(from: 2, to: w - 2, by: 2) {
+                let i = r * w + c
+                res.append(abs(img[i] - (img[i - 1] + img[i + 1] + img[i - w] + img[i + w]) / 4))
+            }
+        }
+        res.sort()
+        lastPixelNoise = res[res.count / 2]
+    }
+
+    /// v -= (left + right + up + down + 5 v) * 455 / 4096, the vendor's periodic high-pass of the SSN correction.
+    static func ssnHighPass(_ v: [Float], w: Int, h: Int) -> [Float] {
+        var out = v
+        for r in 0..<h {
+            for c in 0..<w {
+                let i = r * w + c
+                let l = c > 0 ? v[i - 1] : v[i], rr = c < w - 1 ? v[i + 1] : v[i]
+                let u = r > 0 ? v[i - w] : v[i], d = r < h - 1 ? v[i + w] : v[i]
+                out[i] = v[i] - (l + rr + u + d + 5 * v[i]) * 455 / 4096
+            }
+        }
+        return out
+    }
+
+    /// Spatial noise filter, a port of the vendor's 3DNR SNF: 5x5 range-weighted mean, weight 255 exp(-d^2/32) of the
+    /// difference to the centre (capped at 39 counts), so pixel noise of a few counts is averaged away and edges stay.
+    static func pixelNoise(_ v: [Float], w: Int, h: Int) -> Float {
+        var res = [Float](); res.reserveCapacity(w * h / 4)
+        for r in stride(from: 2, to: h - 2, by: 2) {
+            for c in stride(from: 2, to: w - 2, by: 2) {
+                let i = r * w + c
+                res.append(abs(v[i] - (v[i - 1] + v[i + 1] + v[i - w] + v[i + w]) / 4))
+            }
+        }
+        res.sort()
+        return res[res.count / 2]
+    }
+    static func sigmaFilter(_ v: [Float], w: Int, h: Int, sigma: Float = 4) -> [Float] {
+        var out = v
+        // weight 255 exp(-d^2 / (2 sigma^2)), d capped at ~2.5 sigma (vendor: sigma 4, cap 39)
+        let cap = max(10, Int(2.5 * sigma * 4))
+        let lut: [Float] = (0...cap).map { let d = Float($0) / 4; return exp(-d * d / (2 * sigma * sigma)) }
+        for r in 0..<h {
+            for c in 0..<w {
+                let p = v[r * w + c]
+                var sw: Float = 0, sv: Float = 0
+                for dr in -2...2 {
+                    var rr = r + dr; if rr < 0 { rr = -rr } else if rr >= h { rr = 2 * h - 2 - rr }
+                    for dc in -2...2 {
+                        var cc = c + dc; if cc < 0 { cc = -cc } else if cc >= w { cc = 2 * w - 2 - cc }
+                        let q = v[rr * w + cc]
+                        let wt = lut[min(Int(abs(q - p) * 4), cap)]
+                        sw += wt; sv += wt * q
+                    }
+                }
+                out[r * w + c] = sv / sw
+            }
+        }
+        return out
+    }
+
+    /// Temporal noise filter, a port of the vendor's raw 3DNR TNF at strength 50 (libifrgisp NR_V2_1_Filter14bit):
+    /// per pixel, D = |median of the 4 neighbours - previous output|, smoothed 3x3; where D is below a threshold
+    /// (8 counts + the measured noise level) the previous output is weighted up to 999/1024, falling linearly to
+    /// ~0 at the threshold, so still areas are averaged over many frames and moving edges are left sharp.
+    private func temporalFilter(_ img: inout [Float]) {
+        let n = w * h
+        guard var prev = temporalPrev, prev.count == n else { temporalPrev = img; return }
+        var dd = [Float](repeating: 0, count: n)
+        for r in 0..<h {
+            for c in 0..<w {
+                let i = r * w + c
+                let a = img[c > 0 ? i - 1 : i + 1], b = img[c < w - 1 ? i + 1 : i - 1]
+                let u = img[r > 0 ? i - w : i + w], d = img[r < h - 1 ? i + w : i - w]
+                // median of 4 = mean of the middle two
+                let lo1 = min(a, b), hi1 = max(a, b), lo2 = min(u, d), hi2 = max(u, d)
+                let med = (max(lo1, lo2) + min(hi1, hi2)) / 2
+                dd[i] = abs(med - prev[i])
+            }
+        }
+        var noiseSum: Float = 0, noiseN: Float = 0
+        for v in dd where v <= 32 { noiseSum += v; noiseN += 1 }
+        let thr = 8 + temporalNoise
+        for r in 0..<h {
+            for c in 0..<w {
+                let i = r * w + c
+                var s: Float = 0, k: Float = 0
+                for rr in max(0, r - 1)...min(h - 1, r + 1) { for cc in max(0, c - 1)...min(w - 1, c + 1) { s += dd[rr * w + cc]; k += 1 } }
+                let d3 = s / k
+                let a: Float = d3 < thr ? 999 * (1 - d3 / thr) : 8
+                prev[i] = (a * prev[i] + (1024 - a) * img[i]) / 1024
+            }
+        }
+        if noiseN > 0 { temporalNoise = noiseSum / noiseN }
+        temporalPrev = prev
+        img = prev
     }
 
     /// Median, then mean of the values within 30 counts of it (sorts `v` in place).
@@ -575,20 +1054,19 @@ final class FrameProcessor: @unchecked Sendable {
             }
             return lut[t]
         }
-        let f = max(1, min(settings.upscale, 8))
-        let image: CGImage
-        if f == 1 {
-            var pixels = [UInt32](repeating: 0, count: width * height)
-            for i in 0..<pixels.count { pixels[i] = colour(v[i]) }
-            guard let img = Self.makeImage(pixels, width: width, height: height) else { return nil }
-            image = img
-        } else {
-            let up = Self.bicubic(v, width: width, height: height, factor: f)
-            var pixels = [UInt32](repeating: 0, count: up.count)
-            for i in 0..<pixels.count { pixels[i] = colour(up[i]) }
-            guard let img = Self.makeImage(pixels, width: width * f, height: height * f) else { return nil }
-            image = img
-        }
+        let f = max(1, min(settings.upscale, 16))
+        // Colour through a fine lookup table over the value range (plus the highlight band), so the
+        // per-pixel work at x8/x16 (up to 1536x1536) is one multiply-add and one table read.
+        var tLo = lo, tHi = hi
+        if let (bl, bh) = band { tLo = min(tLo, bl); tHi = max(tHi, bh) }
+        tLo -= 1; tHi += 1
+        let bins = 8192
+        let binScale = Float(bins - 1) / (tHi - tLo)
+        var ctab = [UInt32](repeating: 0, count: bins)
+        for i in 0..<bins { ctab[i] = colour(tLo + Float(i) / binScale) }
+        let field = f == 1 ? v : Self.bicubic(v, width: width, height: height, factor: f)
+        guard let image = Self.colourImage(field, width: width * f, height: height * f,
+                                           offset: tLo, scale: binScale, table: ctab) else { return nil }
         let v = m
 
         return ProcessedFrame(
@@ -606,37 +1084,84 @@ final class FrameProcessor: @unchecked Sendable {
     }
 
     /// Catmull-Rom bicubic upscaling of a value field (smooth gradients without blocky pixels).
+    /// Separable; the tap positions and weights depend only on the output index, so they are computed once.
     static func bicubic(_ v: [Float], width w: Int, height h: Int, factor f: Int) -> [Float] {
         let ow = w * f, oh = h * f
-        func cubic(_ t: Float) -> (Float, Float, Float, Float) {
-            let t2 = t * t, t3 = t2 * t
-            return (-0.5 * t3 + t2 - 0.5 * t, 1.5 * t3 - 2.5 * t2 + 1, -1.5 * t3 + 2 * t2 + 0.5 * t, 0.5 * t3 - 0.5 * t2)
+        func taps(_ n: Int, _ size: Int) -> (idx: [Int], wt: [Float]) {
+            var idx = [Int](repeating: 0, count: n * 4), wt = [Float](repeating: 0, count: n * 4)
+            for o in 0..<n {
+                let s = (Float(o) + 0.5) / Float(f) - 0.5
+                let i0 = Int(s.rounded(.down)), t = s - Float(i0)
+                let t2 = t * t, t3 = t2 * t
+                let k: [Float] = [-0.5 * t3 + t2 - 0.5 * t, 1.5 * t3 - 2.5 * t2 + 1,
+                                  -1.5 * t3 + 2 * t2 + 0.5 * t, 0.5 * t3 - 0.5 * t2]
+                for j in 0..<4 { idx[o * 4 + j] = min(max(i0 - 1 + j, 0), size - 1); wt[o * 4 + j] = k[j] }
+            }
+            return (idx, wt)
         }
-        // Horizontal pass.
+        let hx = taps(ow, w), vy = taps(oh, h)
+        // Horizontal pass (h rows only: cheap).
         var tmp = [Float](repeating: 0, count: ow * h)
-        for y in 0..<h {
-            let row = y * w
-            for x in 0..<ow {
-                let sx = (Float(x) + 0.5) / Float(f) - 0.5
-                let x0 = Int(sx.rounded(.down)), t = sx - Float(x0)
-                let (a, b, c, d) = cubic(t)
-                func at(_ i: Int) -> Float { v[row + min(max(i, 0), w - 1)] }
-                tmp[y * ow + x] = a * at(x0 - 1) + b * at(x0) + c * at(x0 + 1) + d * at(x0 + 2)
+        v.withUnsafeBufferPointer { src in
+            tmp.withUnsafeMutableBufferPointer { dst in
+                hx.idx.withUnsafeBufferPointer { ix in
+                    hx.wt.withUnsafeBufferPointer { wx in
+                        for y in 0..<h {
+                            let row = y * w, orow = y * ow
+                            for x in 0..<ow {
+                                let k = x * 4
+                                dst[orow + x] = wx[k] * src[row + ix[k]] + wx[k + 1] * src[row + ix[k + 1]]
+                                    + wx[k + 2] * src[row + ix[k + 2]] + wx[k + 3] * src[row + ix[k + 3]]
+                            }
+                        }
+                    }
+                }
             }
         }
-        // Vertical pass.
+        // Vertical pass: each output row is a weighted sum of four tmp rows (vectorised).
         var out = [Float](repeating: 0, count: ow * oh)
-        for y in 0..<oh {
-            let sy = (Float(y) + 0.5) / Float(f) - 0.5
-            let y0 = Int(sy.rounded(.down)), t = sy - Float(y0)
-            let (a, b, c, d) = cubic(t)
-            let r0 = min(max(y0 - 1, 0), h - 1) * ow, r1 = min(max(y0, 0), h - 1) * ow
-            let r2 = min(max(y0 + 1, 0), h - 1) * ow, r3 = min(max(y0 + 2, 0), h - 1) * ow
-            for x in 0..<ow {
-                out[y * ow + x] = a * tmp[r0 + x] + b * tmp[r1 + x] + c * tmp[r2 + x] + d * tmp[r3 + x]
+        tmp.withUnsafeBufferPointer { t in
+            out.withUnsafeMutableBufferPointer { o in
+                let n = vDSP_Length(ow)
+                for y in 0..<oh {
+                    let k = y * 4, dst = o.baseAddress! + y * ow
+                    var a = vy.wt[k], b = vy.wt[k + 1], c = vy.wt[k + 2], d = vy.wt[k + 3]
+                    vDSP_vsmul(t.baseAddress! + vy.idx[k] * ow, 1, &a, dst, 1, n)
+                    vDSP_vsma(t.baseAddress! + vy.idx[k + 1] * ow, 1, &b, dst, 1, dst, 1, n)
+                    vDSP_vsma(t.baseAddress! + vy.idx[k + 2] * ow, 1, &c, dst, 1, dst, 1, n)
+                    vDSP_vsma(t.baseAddress! + vy.idx[k + 3] * ow, 1, &d, dst, 1, dst, 1, n)
+                }
             }
         }
         return out
+    }
+
+    /// RGBX image from a value field through a colour table: index = (value - offset) * scale, clamped.
+    static func colourImage(_ v: [Float], width: Int, height: Int, offset: Float, scale: Float,
+                            table: [UInt32]) -> CGImage? {
+        let n = width * height
+        var idx = [Float](repeating: 0, count: n)
+        var s = scale, b = -offset * scale, lo: Float = 0, hi = Float(table.count - 1)
+        vDSP_vsmsa(v, 1, &s, &b, &idx, 1, vDSP_Length(n))
+        vDSP_vclip(idx, 1, &lo, &hi, &idx, 1, vDSP_Length(n))
+        var pixels = Data(count: n * 4)
+        pixels.withUnsafeMutableBytes { raw in
+            let px = raw.bindMemory(to: UInt32.self)
+            table.withUnsafeBufferPointer { t in
+                idx.withUnsafeBufferPointer { ix in
+                    for i in 0..<n {
+                        let x = ix[i]
+                        px[i] = t[x.isNaN ? 0 : Int(x)]
+                    }
+                }
+            }
+        }
+        guard let provider = CGDataProvider(data: pixels as CFData) else { return nil }
+        return CGImage(
+            width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
+            bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
+            provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
     }
 
     /// Counts for a temperature (inverse of the radiometric model, by bisection); used for highlight bands.
@@ -650,13 +1175,4 @@ final class FrameProcessor: @unchecked Sendable {
         return (a + b) / 2
     }
 
-    static func makeImage(_ pixels: [UInt32], width: Int, height: Int) -> CGImage? {
-        let data = pixels.withUnsafeBufferPointer { Data(buffer: $0) }
-        guard let provider = CGDataProvider(data: data as CFData) else { return nil }
-        return CGImage(
-            width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
-            bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
-            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
-            provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
-    }
 }
