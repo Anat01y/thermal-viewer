@@ -33,6 +33,9 @@ struct ProcessingSettings: Equatable, Codable {
     var spatialFilter: Bool = true
     /// Spatial filter window in multiples of the measured pixel noise.
     var spatialStrength: Double = 2.5
+    /// Upscale with the system's on-device super-resolution model instead of bicubic (display only; needs
+    /// macOS / iOS 26 and supported hardware, otherwise bicubic is used).
+    var aiUpscale: Bool = false
     /// Vendor-style temporal noise filter (3DNR TNF) on the measured values.
     var temporalFilter: Bool = true
     /// Smallest automatic display span, in counts (about 25 counts per °C).
@@ -73,6 +76,7 @@ struct ProcessingSettings: Equatable, Codable {
         spatialFilter = (try? c.decode(Bool.self, forKey: .spatialFilter)) ?? d.spatialFilter
         spatialStrength = (try? c.decode(Double.self, forKey: .spatialStrength)) ?? d.spatialStrength
         temporalFilter = (try? c.decode(Bool.self, forKey: .temporalFilter)) ?? d.temporalFilter
+        aiUpscale = (try? c.decode(Bool.self, forKey: .aiUpscale)) ?? d.aiUpscale
     }
     /// Noise reduction level for the UI: 0 = off, else spatial window in noise multiples.
     var noiseReduction: Double {
@@ -229,6 +233,7 @@ final class FrameProcessor: @unchecked Sendable {
     var persistPattern = true
     /// Pixel-scale pattern of the last output (median |pixel - mean of 4 neighbours|), for diagnostics.
     private(set) var lastPixelNoise: Float = 0
+    private let aiUpscaler = AIUpscaler()
     private var agcLow: Float?
     private var agcHigh: Float?
 
@@ -1064,7 +1069,14 @@ final class FrameProcessor: @unchecked Sendable {
         let binScale = Float(bins - 1) / (tHi - tLo)
         var ctab = [UInt32](repeating: 0, count: bins)
         for i in 0..<bins { ctab[i] = colour(tLo + Float(i) / binScale) }
-        let field = f == 1 ? v : Self.bicubic(v, width: width, height: height, factor: f)
+        var field: [Float]
+        if f == 1 {
+            field = v
+        } else if settings.aiUpscale, let up = aiUpscaler.upscale(v, width: width, height: height, factor: f, lo: tLo, hi: tHi) {
+            field = up
+        } else {
+            field = Self.bicubic(v, width: width, height: height, factor: f)
+        }
         guard let image = Self.colourImage(field, width: width * f, height: height * f,
                                            offset: tLo, scale: binScale, table: ctab) else { return nil }
         let v = m

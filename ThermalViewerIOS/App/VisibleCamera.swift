@@ -169,7 +169,8 @@ struct FusionView<Thermal: View>: View {
     }
 
     private var thermalImageView: some View {
-        Image(decorative: thermalImage, scale: 1).resizable().interpolation(.high)
+        // Upscaling off (96 px wide): show the sensor's pixels; smooth resizing made Off look like x16.
+        Image(decorative: thermalImage, scale: 1).resizable().interpolation(thermalImage.width > 128 ? .high : .none)
     }
 
     @ViewBuilder private func visible(side: CGFloat, saturation: Double) -> some View {

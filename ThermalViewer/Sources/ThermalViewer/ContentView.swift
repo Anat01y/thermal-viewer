@@ -47,6 +47,9 @@ struct ContentView: View {
                 Picker("Upscaling", selection: $model.settings.upscale) {
                     Text("Off").tag(1); Text("×2").tag(2); Text("×4").tag(4); Text("×8").tag(8); Text("×16").tag(16)
                 }
+                Toggle("AI upscaling", isOn: $model.settings.aiUpscale)
+                    .disabled(!AIUpscaler.isAvailable || model.settings.upscale == 1)
+                    .help("On-device super-resolution model (macOS / iOS 26+). Display only; readings are unchanged.")
                 Picker("Colours", selection: $model.settings.equalize) {
                     Text("Linear").tag(false); Text("Equalised").tag(true)
                 }
@@ -317,7 +320,8 @@ struct ThermalImageView: View {
             ZStack(alignment: .topLeading) {
                 Image(decorative: frame.image, scale: 1)
                     .resizable()
-                    .interpolation(.high)
+                    // Upscaling off: show the sensor's pixels (smooth resizing here made Off look like x16).
+                    .interpolation(frame.image.width > frame.width ? .high : .none)
                     .frame(width: size.width, height: size.height)
                 marker(at: frame.maxPoint, sx: sx, sy: sy, color: .red, symbol: "triangle.fill")
                 marker(at: frame.minPoint, sx: sx, sy: sy, color: .blue, symbol: "triangle.fill", flipped: true)

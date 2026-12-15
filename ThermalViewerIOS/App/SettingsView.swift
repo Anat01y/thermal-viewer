@@ -17,6 +17,9 @@ struct SettingsView: View {
                     Picker("Upscaling", selection: $model.settings.upscale) {
                         Text("Off").tag(1); Text("×2").tag(2); Text("×4").tag(4); Text("×8").tag(8); Text("×16").tag(16)
                     }
+                    Toggle("AI upscaling", isOn: $model.settings.aiUpscale)
+                        .disabled(!AIUpscaler.isAvailable || model.settings.upscale == 1)
+                        .help("On-device super-resolution model (macOS / iOS 26+). Display only; readings are unchanged.")
                     Picker("Colour distribution", selection: $model.settings.equalize) {
                         Text("Linear").tag(false); Text("Equalised (more detail)").tag(true)
                     }

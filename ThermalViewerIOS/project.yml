@@ -19,6 +19,8 @@ targets:
         group: Shared
       - path: ../ThermalViewer/Sources/ThermalViewer/FrameProcessor.swift
         group: Shared
+      - path: ../ThermalViewer/Sources/ThermalViewer/AIUpscaler.swift
+        group: Shared
       - path: ../ThermalViewer/Sources/ThermalViewer/Measurement.swift
         group: Shared
       - path: ../ThermalViewer/Sources/ThermalViewer/MediaLibrary.swift
