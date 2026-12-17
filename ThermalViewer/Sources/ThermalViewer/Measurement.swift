@@ -70,6 +70,11 @@ struct MeasurementSettings: Codable, Equatable {
         return fahrenheit ? Double(c) * 9 / 5 + 32 : Double(c)
     }
 
+    /// °C to the display unit and back, for settings entered in the user's unit.
+    func toUnit(_ c: Double) -> Double { fahrenheit ? c * 9 / 5 + 32 : c }
+    func fromUnit(_ v: Double) -> Double { fahrenheit ? (v - 32) * 5 / 9 : v }
+    var unit: String { fahrenheit ? "°F" : "°C" }
+
     func unitLabel(_ f: ProcessedFrame) -> String {
         f.celsius == nil ? "counts" : (fahrenheit ? "°F" : "°C")
     }

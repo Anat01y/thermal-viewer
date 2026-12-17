@@ -6,6 +6,37 @@ struct SettingsView: View {
     @Binding var showFusionCalibration: Bool
     @State private var confirmCalibration = false
 
+    /// A °C setting shown and edited in the user's temperature unit.
+    private func unitBinding(_ key: WritableKeyPath<ProcessingSettings, Double>) -> Binding<Double> {
+        Binding(get: { model.measurement.toUnit(model.settings[keyPath: key]) },
+                set: { model.settings[keyPath: key] = model.measurement.fromUnit($0) })
+    }
+
+    /// A fixed end of the colour range: type a value (negative allowed) or step by one degree. Sensor counts
+    /// when there is no temperature model.
+    @ViewBuilder
+    private func rangeLimit(_ label: String, _ celsius: WritableKeyPath<ProcessingSettings, Double>,
+                            counts: WritableKeyPath<ProcessingSettings, Double>) -> some View {
+        if let f = model.frame, f.celsius == nil {
+            Stepper("\(label): \(Int(model.settings[keyPath: counts])) counts",
+                    value: Binding(get: { model.settings[keyPath: counts] }, set: { model.settings[keyPath: counts] = $0 }),
+                    step: 10)
+        } else {
+            let value = unitBinding(celsius)
+            Stepper(value: value, step: 1) {
+                HStack {
+                    Text(label)
+                    Spacer()
+                    TextField("", value: value, format: .number.precision(.fractionLength(0...1)))
+                        .keyboardType(.numbersAndPunctuation)
+                        .multilineTextAlignment(.trailing)
+                        .frame(width: 64)
+                    Text(model.measurement.unit).foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
     var body: some View {
         NavigationStack {
             Form {
@@ -54,21 +85,29 @@ struct SettingsView: View {
                     }
                 } header: { Text("Highlight") } footer: { Text("Colours only the temperatures in the chosen band; the rest is grey.") }
                 Section {
-                    Toggle("Automatic", isOn: $model.settings.autoRange)
-                    if model.settings.autoRange {
+                    Toggle("Automatic low", isOn: $model.settings.autoLow)
+                    if !model.settings.autoLow { rangeLimit("Low", \.manualLowC, counts: \.manualLow) }
+                    Toggle("Automatic high", isOn: $model.settings.autoHigh)
+                    if !model.settings.autoHigh { rangeLimit("High", \.manualHighC, counts: \.manualHigh) }
+                    if model.settings.autoLow || model.settings.autoHigh {
                         Stepper(String(format: "Min. auto range %.1f °C", model.settings.minimumSpan / 25),
                                 value: $model.settings.minimumSpan, in: 12...250, step: 12.5)
-                    } else {
-                        Stepper("Low: \(Int(model.settings.manualLow))", value: $model.settings.manualLow, step: 10)
-                        Stepper("High: \(Int(model.settings.manualHigh))", value: $model.settings.manualHigh, step: 10)
-                        Button("Lock current range") {
+                    }
+                    if !model.settings.autoLow || !model.settings.autoHigh {
+                        Button("Use current range") {
                             if let f = model.frame {
                                 model.settings.manualLow = Double(f.displayLow.rounded())
                                 model.settings.manualHigh = Double(f.displayHigh.rounded())
+                                if let c = f.celsius {
+                                    model.settings.manualLowC = (Double(c(f.displayLow)) * 2).rounded() / 2
+                                    model.settings.manualHighC = (Double(c(f.displayHigh)) * 2).rounded() / 2
+                                }
                             }
                         }
                     }
-                } header: { Text("Range") } footer: { Text("Manual limits are in sensor counts (about 25 counts per °C).") }
+                } header: { Text("Range") } footer: {
+                    Text("Fix one or both ends of the colour scale, e.g. low 0 °C with an automatic high to bring out the ground under a cold sky. Temperatures beyond a fixed end get the palette's end colour.")
+                }
                 Section("On-screen readings") {
                     Toggle("Hottest point", isOn: $model.measurement.showMax)
                     Toggle("Coldest point", isOn: $model.measurement.showMin)

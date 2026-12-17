@@ -14,8 +14,13 @@ struct ProcessingSettings: Equatable, Codable {
     var temporalSmoothing: Double = 0.5
     var destripe: Bool = true
     var repairBadPixels: Bool = true
-    var autoRange: Bool = true
-    /// Manual display range in raw counts (used when autoRange is false).
+    /// Each end of the colour range is automatic (follows the scene) or fixed (the manual value below).
+    var autoLow: Bool = true
+    var autoHigh: Bool = true
+    /// Manual display range in °C (used for the fixed ends when temperatures are available).
+    var manualLowC: Double = 0
+    var manualHighC: Double = 20
+    /// Manual display range in raw counts (used for the fixed ends when there is no temperature model).
     var manualLow: Double = 3800
     var manualHigh: Double = 4400
     var rotation: Rotation = .r0
@@ -58,9 +63,14 @@ struct ProcessingSettings: Equatable, Codable {
         temporalSmoothing = (try? c.decode(Double.self, forKey: .temporalSmoothing)) ?? d.temporalSmoothing
         destripe = (try? c.decode(Bool.self, forKey: .destripe)) ?? d.destripe
         repairBadPixels = (try? c.decode(Bool.self, forKey: .repairBadPixels)) ?? d.repairBadPixels
-        autoRange = (try? c.decode(Bool.self, forKey: .autoRange)) ?? d.autoRange
+        // Older versions had one switch for both ends.
+        let both = try? decoder.container(keyedBy: LegacyKeys.self).decode(Bool.self, forKey: .autoRange)
+        autoLow = (try? c.decode(Bool.self, forKey: .autoLow)) ?? both ?? d.autoLow
+        autoHigh = (try? c.decode(Bool.self, forKey: .autoHigh)) ?? both ?? d.autoHigh
         manualLow = (try? c.decode(Double.self, forKey: .manualLow)) ?? d.manualLow
         manualHigh = (try? c.decode(Double.self, forKey: .manualHigh)) ?? d.manualHigh
+        manualLowC = (try? c.decode(Double.self, forKey: .manualLowC)) ?? d.manualLowC
+        manualHighC = (try? c.decode(Double.self, forKey: .manualHighC)) ?? d.manualHighC
         rotation = (try? c.decode(Rotation.self, forKey: .rotation)) ?? d.rotation
         mirror = (try? c.decode(Bool.self, forKey: .mirror)) ?? d.mirror
         useLensCalibration = (try? c.decode(Bool.self, forKey: .useLensCalibration)) ?? d.useLensCalibration
@@ -78,6 +88,7 @@ struct ProcessingSettings: Equatable, Codable {
         temporalFilter = (try? c.decode(Bool.self, forKey: .temporalFilter)) ?? d.temporalFilter
         aiUpscale = (try? c.decode(Bool.self, forKey: .aiUpscale)) ?? d.aiUpscale
     }
+    private enum LegacyKeys: String, CodingKey { case autoRange }
     /// Noise reduction level for the UI: 0 = off, else spatial window in noise multiples.
     var noiseReduction: Double {
         get { spatialFilter ? spatialStrength : 0 }
@@ -1004,21 +1015,35 @@ final class FrameProcessor: @unchecked Sendable {
 
         var lo: Float, hi: Float
         let sorted = v.sorted()
-        if settings.autoRange {
-            var pLo = sorted[Int(Float(sorted.count) * 0.005)]
-            var pHi = sorted[Int(Float(sorted.count) * 0.995)]
-            let minSpan = Float(max(settings.minimumSpan, 8))
-            if pHi - pLo < minSpan { let mid = (pHi + pLo) / 2; pLo = mid - minSpan / 2; pHi = mid + minSpan / 2 }
-            if let l = agcLow, let hh = agcHigh {
-                lo = l * 0.85 + pLo * 0.15
-                hi = hh * 0.85 + pHi * 0.15
-            } else {
-                lo = pLo; hi = pHi
-            }
-            agcLow = lo; agcHigh = hi
+        // Automatic ends: scene percentiles, smoothed over frames (kept up to date even while an end is fixed,
+        // so switching back to automatic does not jump).
+        var pLo = sorted[Int(Float(sorted.count) * 0.005)]
+        var pHi = sorted[Int(Float(sorted.count) * 0.995)]
+        let minSpan = Float(max(settings.minimumSpan, 8))
+        if pHi - pLo < minSpan { let mid = (pHi + pLo) / 2; pLo = mid - minSpan / 2; pHi = mid + minSpan / 2 }
+        if let l = agcLow, let hh = agcHigh {
+            lo = l * 0.85 + pLo * 0.15
+            hi = hh * 0.85 + pHi * 0.15
         } else {
-            lo = Float(settings.manualLow)
-            hi = Float(max(settings.manualHigh, settings.manualLow + 1))
+            lo = pLo; hi = pHi
+        }
+        agcLow = lo; agcHigh = hi
+        if !settings.autoLow || !settings.autoHigh {
+            // Fixed ends. Temperatures map to different counts as the sensor warms, so convert every frame.
+            let fLo: Float, fHi: Float
+            if let conv = converter {
+                fLo = counts(forCelsius: Float(settings.manualLowC), fpa: fpa, using: conv)
+                fHi = counts(forCelsius: Float(settings.manualHighC), fpa: fpa, using: conv)
+            } else {
+                fLo = Float(settings.manualLow); fHi = Float(settings.manualHigh)
+            }
+            if !settings.autoLow && !settings.autoHigh {
+                lo = min(fLo, fHi); hi = max(max(fLo, fHi), lo + 1)
+            } else if !settings.autoLow {
+                lo = fLo; hi = max(hi, lo + minSpan)
+            } else {
+                hi = fHi; lo = min(lo, hi - minSpan)
+            }
         }
 
         // Value -> palette index: linear, or histogram-equalised within [lo, hi].
@@ -1176,13 +1201,20 @@ final class FrameProcessor: @unchecked Sendable {
             provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
     }
 
-    /// Counts for a temperature (inverse of the radiometric model, by bisection); used for highlight bands.
+    /// Counts for a temperature (inverse of the radiometric model, by bisection); used for highlight bands
+    /// and the manual range.
     private func counts(forCelsius t: Float, fpa: Float, using r: RadiometricConverter) -> Float {
         var a: Float = 0, b: Float = 16383
+        // The model clamps to its range (about -40...+150 °C at low gain): every count below the floor reads
+        // the floor. Aim just inside it, or a limit at or beyond it would land on count 0 / 16383 and squeeze
+        // the whole scene into a sliver of the palette.
+        let floor = r.celsius(counts: a, fpaTemp: fpa, settings: measurement) ?? -.infinity
+        let ceiling = r.celsius(counts: b, fpaTemp: fpa, settings: measurement) ?? .infinity
+        let target = ceiling > floor + 0.2 ? min(max(t, floor + 0.05), ceiling - 0.05) : t
         for _ in 0..<24 {
             let mid = (a + b) / 2
             let c = r.celsius(counts: mid, fpaTemp: fpa, settings: measurement) ?? -.infinity
-            if c < t { a = mid } else { b = mid }
+            if c < target { a = mid } else { b = mid }
         }
         return (a + b) / 2
     }
