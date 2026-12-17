@@ -9,7 +9,7 @@ struct SettingsView: View {
     /// A °C setting shown and edited in the user's temperature unit.
     private func unitBinding(_ key: WritableKeyPath<ProcessingSettings, Double>) -> Binding<Double> {
         Binding(get: { model.measurement.toUnit(model.settings[keyPath: key]) },
-                set: { model.settings[keyPath: key] = model.measurement.fromUnit($0) })
+                set: { if $0.isFinite { model.settings[keyPath: key] = model.measurement.fromUnit($0) } })
     }
 
     /// A fixed end of the colour range: type a value (negative allowed) or step by one degree. Sensor counts
@@ -17,9 +17,9 @@ struct SettingsView: View {
     @ViewBuilder
     private func rangeLimit(_ label: String, _ celsius: WritableKeyPath<ProcessingSettings, Double>,
                             counts: WritableKeyPath<ProcessingSettings, Double>) -> some View {
-        if let f = model.frame, f.celsius == nil {
+        if let f = model.frame, f.celsius == nil || model.settings.manualInCounts {
             Stepper("\(label): \(Int(model.settings[keyPath: counts])) counts",
-                    value: Binding(get: { model.settings[keyPath: counts] }, set: { model.settings[keyPath: counts] = $0 }),
+                    value: Binding(get: { model.settings[keyPath: counts] }, set: { if $0.isFinite { model.settings[keyPath: counts] = $0 } }),
                     step: 10)
         } else {
             let value = unitBinding(celsius)
@@ -98,9 +98,10 @@ struct SettingsView: View {
                             if let f = model.frame {
                                 model.settings.manualLow = Double(f.displayLow.rounded())
                                 model.settings.manualHigh = Double(f.displayHigh.rounded())
-                                if let c = f.celsius {
+                                if let c = f.celsius, c(f.displayLow).isFinite, c(f.displayHigh).isFinite {
                                     model.settings.manualLowC = (Double(c(f.displayLow)) * 2).rounded() / 2
                                     model.settings.manualHighC = (Double(c(f.displayHigh)) * 2).rounded() / 2
+                                    model.settings.manualInCounts = false
                                 }
                             }
                         }
