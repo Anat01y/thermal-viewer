@@ -53,7 +53,7 @@ final class RadiometricModel: RadiometricConverter, @unchecked Sendable {
         let d = Double(counts) - st.base
         var g = st.r2 != 0 ? ((4 * st.r2 * d + st.r1 * st.r1).squareRoot() - st.r1) / (2 * st.r2) : d / st.r1
         g = g.rounded(.towardZero)
-        guard g > st.O else { return Float(p.tMin) }
+        guard g > st.O else { return Float(p.tMin + settings.offset) }   // same floor as the other clamps
         let tbb = min(max(st.B / log(st.F + st.R / (g - st.O)) - 273.15, p.tMin), p.tMax)
         // MT_BBtemp2Objtemp (Stefan-Boltzmann): emissivity, reflected and atmosphere.
         let e = settings.emissivity, tau = st.tau

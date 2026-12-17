@@ -23,6 +23,9 @@ struct ProcessingSettings: Equatable, Codable {
     /// Manual display range in raw counts (used for the fixed ends when there is no temperature model).
     var manualLow: Double = 3800
     var manualHigh: Double = 4400
+    /// Fixed ends use the count values even with a temperature model: settings and captures from versions
+    /// that only had count limits keep their range until the user enters temperatures.
+    var manualInCounts: Bool = false
     var rotation: Rotation = .r0
     var mirror: Bool = false
     /// Prefer the lens-cover calibration over the factory tables when one exists.
@@ -71,6 +74,8 @@ struct ProcessingSettings: Equatable, Codable {
         manualHigh = (try? c.decode(Double.self, forKey: .manualHigh)) ?? d.manualHigh
         manualLowC = (try? c.decode(Double.self, forKey: .manualLowC)) ?? d.manualLowC
         manualHighC = (try? c.decode(Double.self, forKey: .manualHighC)) ?? d.manualHighC
+        manualInCounts = (try? c.decode(Bool.self, forKey: .manualInCounts))
+            ?? (both == false && !c.contains(.manualLowC))
         rotation = (try? c.decode(Rotation.self, forKey: .rotation)) ?? d.rotation
         mirror = (try? c.decode(Bool.self, forKey: .mirror)) ?? d.mirror
         useLensCalibration = (try? c.decode(Bool.self, forKey: .useLensCalibration)) ?? d.useLensCalibration
@@ -1031,9 +1036,9 @@ final class FrameProcessor: @unchecked Sendable {
         if !settings.autoLow || !settings.autoHigh {
             // Fixed ends. Temperatures map to different counts as the sensor warms, so convert every frame.
             let fLo: Float, fHi: Float
-            if let conv = converter {
-                fLo = counts(forCelsius: Float(settings.manualLowC), fpa: fpa, using: conv)
-                fHi = counts(forCelsius: Float(settings.manualHighC), fpa: fpa, using: conv)
+            if let conv = converter, !settings.manualInCounts {
+                fLo = counts(forCelsius: Float(settings.manualLowC), fpa: fpa, using: conv, clampToRange: true)
+                fHi = counts(forCelsius: Float(settings.manualHighC), fpa: fpa, using: conv, clampToRange: true)
             } else {
                 fLo = Float(settings.manualLow); fHi = Float(settings.manualHigh)
             }
@@ -1203,20 +1208,26 @@ final class FrameProcessor: @unchecked Sendable {
 
     /// Counts for a temperature (inverse of the radiometric model, by bisection); used for highlight bands
     /// and the manual range.
-    private func counts(forCelsius t: Float, fpa: Float, using r: RadiometricConverter) -> Float {
+    /// Returns the first count reading at or above `t`.
+    /// - clampToRange: the model clamps to its range (about -40...+187 °C at low gain), so every count below
+    ///   the floor reads the floor. For colour-range limits, aim just inside it, or a limit at or beyond it
+    ///   would land on count 0 / 16383 and squeeze the scene into a sliver of the palette. Highlight bands
+    ///   keep the exact target (nothing is known to be below the floor, so "below -50 °C" marks nothing).
+    private func counts(forCelsius t: Float, fpa: Float, using r: RadiometricConverter,
+                        clampToRange: Bool = false) -> Float {
         var a: Float = 0, b: Float = 16383
-        // The model clamps to its range (about -40...+150 °C at low gain): every count below the floor reads
-        // the floor. Aim just inside it, or a limit at or beyond it would land on count 0 / 16383 and squeeze
-        // the whole scene into a sliver of the palette.
-        let floor = r.celsius(counts: a, fpaTemp: fpa, settings: measurement) ?? -.infinity
-        let ceiling = r.celsius(counts: b, fpaTemp: fpa, settings: measurement) ?? .infinity
-        let target = ceiling > floor + 0.2 ? min(max(t, floor + 0.05), ceiling - 0.05) : t
+        var target = t
+        if clampToRange {
+            let floor = r.celsius(counts: a, fpaTemp: fpa, settings: measurement) ?? -.infinity
+            let ceiling = r.celsius(counts: b, fpaTemp: fpa, settings: measurement) ?? .infinity
+            if ceiling > floor + 0.2 { target = min(max(t, floor + 0.05), ceiling - 0.05) }
+        }
         for _ in 0..<24 {
             let mid = (a + b) / 2
             let c = r.celsius(counts: mid, fpaTemp: fpa, settings: measurement) ?? -.infinity
             if c < target { a = mid } else { b = mid }
         }
-        return (a + b) / 2
+        return b
     }
 
 }
