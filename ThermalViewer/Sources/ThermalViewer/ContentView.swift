@@ -82,18 +82,19 @@ struct ContentView: View {
                 Toggle("Repair bad pixels", isOn: $model.settings.repairBadPixels)
             }
             Section("Range") {
-                Toggle("Automatic", isOn: $model.settings.autoRange)
-                if !model.settings.autoRange {
-                    LabeledContent("Low") {
-                        TextField("", value: $model.settings.manualLow, format: .number).frame(width: 70)
-                    }
-                    LabeledContent("High") {
-                        TextField("", value: $model.settings.manualHigh, format: .number).frame(width: 70)
-                    }
+                Toggle("Automatic low", isOn: $model.settings.autoLow)
+                if !model.settings.autoLow { rangeLimit("Low", \.manualLowC, counts: \.manualLow) }
+                Toggle("Automatic high", isOn: $model.settings.autoHigh)
+                if !model.settings.autoHigh { rangeLimit("High", \.manualHighC, counts: \.manualHigh) }
+                if !model.settings.autoLow || !model.settings.autoHigh {
                     Button("Use current range") {
                         if let f = model.frame {
                             model.settings.manualLow = Double(f.displayLow.rounded())
                             model.settings.manualHigh = Double(f.displayHigh.rounded())
+                            if let c = f.celsius {
+                                model.settings.manualLowC = (Double(c(f.displayLow)) * 2).rounded() / 2
+                                model.settings.manualHighC = (Double(c(f.displayHigh)) * 2).rounded() / 2
+                            }
                         }
                     }
                 }
@@ -214,6 +215,31 @@ struct ContentView: View {
         }
     }
 
+    /// A °C setting shown and edited in the user's temperature unit.
+    private func unitBinding(_ key: WritableKeyPath<ProcessingSettings, Double>) -> Binding<Double> {
+        Binding(get: { model.measurement.toUnit(model.settings[keyPath: key]) },
+                set: { model.settings[keyPath: key] = model.measurement.fromUnit($0) })
+    }
+
+    /// A fixed end of the colour range: °C (in the user's unit), or sensor counts without a temperature model.
+    @ViewBuilder
+    private func rangeLimit(_ label: String, _ celsius: WritableKeyPath<ProcessingSettings, Double>,
+                            counts: WritableKeyPath<ProcessingSettings, Double>) -> some View {
+        if let f = model.frame, f.celsius == nil {
+            LabeledContent("\(label) (counts)") {
+                TextField("", value: Binding(get: { model.settings[keyPath: counts] },
+                                             set: { model.settings[keyPath: counts] = $0 }), format: .number)
+                    .frame(width: 70)
+            }
+        } else {
+            LabeledContent("\(label) \(model.measurement.unit)") {
+                TextField("", value: unitBinding(celsius), format: .number.precision(.fractionLength(0...1)))
+                    .frame(width: 70)
+            }
+            .help("Temperatures beyond this get the palette's end colour.")
+        }
+    }
+
     private func messageView(_ title: String, _ subtitle: String) -> some View {
         VStack(spacing: 8) {
             Image(systemName: "thermometer.medium").font(.system(size: 48))
@@ -240,7 +266,8 @@ struct ContentView: View {
                 }
                 Text(f.mode.rawValue).foregroundStyle(.secondary)
                 Text(String(format: "Sensor %.1f °C", f.fpaTemp)).monospacedDigit().foregroundStyle(.secondary)
-                Text("Range \(Int(f.displayLow))–\(Int(f.displayHigh))").monospacedDigit()
+                Text("Range \(model.measurement.format(f.displayLow, f))–\(model.measurement.format(f.displayHigh, f))")
+                    .monospacedDigit()
                 Text(String(format: "%.0f fps", model.fps)).monospacedDigit()
             } else {
                 Spacer()
