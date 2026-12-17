@@ -9,6 +9,9 @@ targets:
     platform: iOS
     sources:
       - App
+      # App icon (1024x1024), shared with the Mac build script.
+      - path: ../Icon/Assets.xcassets
+        optional: true
       - path: ../ThermalViewer/Sources/ThermalViewer/FrameLayout.swift
         group: Shared
       - path: ../ThermalViewer/Sources/ThermalViewer/Palette.swift
@@ -58,3 +61,4 @@ targets:
         CODE_SIGN_STYLE: Automatic
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "1,2"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
