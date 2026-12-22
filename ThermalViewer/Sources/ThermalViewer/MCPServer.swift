@@ -128,6 +128,8 @@ final class ThermalMCPServer: ObservableObject {
     private var rules: [MeasureRule] = []
     private var lastFrameAt: Date?
     private var monitoringStopped = false
+    /// Frames still in flight when the app pauses or the camera goes away must not count as monitoring resuming.
+    private var resumeNotBefore = Date.distantPast
     private var conditionSince: [String: Date] = [:]
     private var lastValue: [String: Double] = [:]
     private var events: [ThermalEvent] = []
@@ -355,6 +357,7 @@ final class ThermalMCPServer: ObservableObject {
         guard listener != nil else { return }
         emit(type, level: stopsMonitoring ? 3 : 2, message: message)
         if stopsMonitoring, lastFrameAt != nil { monitoringStopped = true }
+        if stopsMonitoring { resumeNotBefore = Date().addingTimeInterval(1.5) }
         if stopsMonitoring { conditionSince = [:] }
     }
 
@@ -416,6 +419,7 @@ final class ThermalMCPServer: ObservableObject {
     func update(frame f: ProcessedFrame, rules: [MeasureRule]) {
         guard running || listener != nil else { return }
         let now = Date()
+        if monitoringStopped, now < resumeNotBefore { return }
         frame = f
         self.rules = rules
         lastFrameAt = now

@@ -464,10 +464,12 @@ final class FrameProcessor: @unchecked Sendable {
             if settings.vendorSSN {
                 gyroMoving = Self.gyroMoving(raw)
                 removeStaticPattern(&img, fpa: fpa)
-            } else if sensorConfigured {
-                learnFlatPattern(&img)
             } else {
-                learnStaticPattern(&img)
+                // Learn only while the camera moves (its gyro) and the view has changed since the last learned
+                // frame: a still view would teach the scene's own fine detail, which then shows as a ghost of that
+                // scene once the camera moves (and a shaky hand would teach the same view over and over).
+                let learn = (cameraMoving(raw) ?? true) && sceneMoving(img)
+                if sensorConfigured { learnFlatPattern(&img, learn: learn) } else { learnStaticPattern(&img, learn: learn) }
             }
         }
         if settings.temporalFilter && mode != .none { temporalFilter(&img) }
@@ -801,46 +803,9 @@ final class FrameProcessor: @unchecked Sendable {
         return abs(sx) + abs(sy) + abs(sz) > 45000
     }
 
-    /// Our scene-based learner: absolute 3x3 high-pass target, moving average while the scene moves.
-    private func learnStaticPattern(_ img: inout [Float]) {
-        let n = w * h
-        var hp = [Float](repeating: 0, count: n)
-        for r in 1..<(h - 1) {
-            for c in 1..<(w - 1) {
-                let i = r * w + c
-                let nb = (img[i - 1] + img[i + 1] + img[i - w] + img[i + w]) * 0.1875
-                    + (img[i - w - 1] + img[i - w + 1] + img[i + w - 1] + img[i + w + 1]) * 0.0625
-                hp[i] = img[i] - nb
-            }
-        }
-        // Motion: mean absolute change of an 8x-subsampled, slightly blurred image since the last check.
-        var small = [Float](); small.reserveCapacity(144)
-        for r in stride(from: 4, to: h - 4, by: 8) {
-            for c in stride(from: 4, to: w - 4, by: 8) {
-                var s: Float = 0
-                for dr in -2...2 { for dc in -2...2 { s += img[(r + dr) * w + c + dc] } }
-                small.append(s / 25)
-            }
-        }
-        var motion: Float = 0
-        if let prev = motionRef, prev.count == small.count {
-            for i in 0..<small.count { motion += abs(small[i] - prev[i]) }
-            motion /= Float(small.count)
-        }
-        if residual == nil { residual = [Float](repeating: 0, count: n) }
-        if motion > 4 {
-            motionRef = small
-            residualLearnedFrames += 1
-            let a: Float = residualLearnedFrames < 50 ? 0.06 : 0.02
-            for i in 0..<n where abs(hp[i]) < 25 { residual![i] += a * (hp[i] - residual![i]) }
-            unsavedLearnedFrames += 1
-            // Save often: short sessions (camera swaps on the phone) used to lose everything learned.
-            if unsavedLearnedFrames >= 50 { flushPattern() }
-        } else if motionRef == nil {
-            motionRef = small
-        }
-        if residualLearnedFrames > 0 { for i in 0..<n { img[i] -= residual![i] } }
-        var res = [Float](); res.reserveCapacity(n / 4)
+    /// Pixel-scale noise of the corrected image (median |pixel - mean of 4 neighbours|), for diagnostics.
+    private func measurePixelNoise(_ img: [Float]) {
+        var res = [Float](); res.reserveCapacity(w * h / 4)
         for r in stride(from: 2, to: h - 2, by: 2) {
             for c in stride(from: 2, to: w - 2, by: 2) {
                 let i = r * w + c
@@ -851,15 +816,92 @@ final class FrameProcessor: @unchecked Sendable {
         lastPixelNoise = res[res.count / 2]
     }
 
+    /// Time of the last frame whose gyro said the camera was turning.
+    private var lastCameraMotion = -Double.infinity
+
+    /// Whether the camera is moving, from its own gyro (held for half a second, so short pauses in a pan still
+    /// count); nil when the camera does not report gyro data.
+    private func cameraMoving(_ raw: RawFrame) -> Bool? {
+        guard raw.words.count > 122 * FrameLayout.width + 59, raw.words[122 * FrameLayout.width + 10] == 1 else { return nil }
+        if raw.timestamp < lastCameraMotion { lastCameraMotion = -.infinity }   // recording restarted
+        if Self.gyroMoving(raw) { lastCameraMotion = raw.timestamp }
+        return raw.timestamp - lastCameraMotion < 0.5
+    }
+
+    /// Recently learned views (8x-subsampled, blurred), so a shaking camera that keeps returning to the same few
+    /// views does not learn them over and over.
+    private var learnedViews: [[Float]] = []
+
+    /// Whether this is a new view: it differs (mean absolute change of an 8x-subsampled, slightly blurred image
+    /// above 4 counts) from each of the last 16 learned views. A pan keeps producing new views; a camera jittering
+    /// around one spot runs out of them after a few frames.
+    private func sceneMoving(_ img: [Float]) -> Bool {
+        var small = [Float](); small.reserveCapacity(144)
+        for r in stride(from: 4, to: h - 4, by: 8) {
+            for c in stride(from: 4, to: w - 4, by: 8) {
+                var s: Float = 0
+                for dr in -2...2 { for dc in -2...2 { s += img[(r + dr) * w + c + dc] } }
+                small.append(s / 25)
+            }
+        }
+        guard let prev = motionRef, prev.count == small.count else {
+            motionRef = small
+            learnedViews = [small]
+            return false
+        }
+        func differs(_ v: [Float]) -> Bool {
+            guard v.count == small.count else { return true }
+            var d: Float = 0
+            for i in 0..<small.count { d += abs(small[i] - v[i]) }
+            return d / Float(small.count) > 4
+        }
+        guard differs(prev), learnedViews.allSatisfy(differs) else { return false }
+        motionRef = small
+        learnedViews.append(small)
+        if learnedViews.count > 16 { learnedViews.removeFirst() }
+        return true
+    }
+
+    /// Our scene-based learner: absolute 3x3 high-pass target, moving average while the camera moves.
+    private func learnStaticPattern(_ img: inout [Float], learn: Bool) {
+        let n = w * h
+        var hp = [Float](repeating: 0, count: n)
+        for r in 1..<(h - 1) {
+            for c in 1..<(w - 1) {
+                let i = r * w + c
+                let nb = (img[i - 1] + img[i + 1] + img[i - w] + img[i + w]) * 0.1875
+                    + (img[i - w - 1] + img[i - w + 1] + img[i + w - 1] + img[i + w + 1]) * 0.0625
+                hp[i] = img[i] - nb
+            }
+        }
+        if residual == nil { residual = [Float](repeating: 0, count: n) }
+        if learn {
+            residualLearnedFrames += 1
+            let a: Float = residualLearnedFrames < 50 ? 0.06 : 0.02
+            for i in 0..<n where abs(hp[i]) < 25 { residual![i] += a * (hp[i] - residual![i]) }
+            unsavedLearnedFrames += 1
+            // Save often: short sessions (camera swaps on the phone) used to lose everything learned.
+            if unsavedLearnedFrames >= 50 { flushPattern() }
+        }
+        if residualLearnedFrames > 0 { for i in 0..<n { img[i] -= residual![i] } }
+        measurePixelNoise(img)
+    }
+
     /// Pixel pattern left after the vendor-path correction (camera B: ~6 counts rms, A: ~3.5; white, and the same in
-    /// every session and scene). Learned from flat parts of the image, where the scene has no pixel-scale detail,
-    /// so it also learns while the camera is still: residual += a * highpass(img - residual) where the 5x5-smoothed
-    /// image is flat (gradient < 3 counts/pixel), the high-pass is small and not part of a thin line. Fast until
-    /// ~100 frames are learned, then slow (time constant ~8 s) so a still textured scene is not burned in.
+    /// every session and scene). Learned from flat parts of the image, where the scene has no pixel-scale detail:
+    /// residual += a * highpass(img - residual) where the 5x5-smoothed image is flat (gradient < 3 counts/pixel),
+    /// the high-pass is small and not part of a thin line. Only while the camera moves (`learn`): a still scene's
+    /// faint texture passes those tests too, and learning it for minutes left a negative ghost of the scene when
+    /// the camera moved. Fast until ~100 frames are learned, then a time constant of ~4 s of movement.
     /// Saved per camera. All pixels including the border are learned (mirrored neighbours).
-    private func learnFlatPattern(_ img: inout [Float]) {
+    private func learnFlatPattern(_ img: inout [Float], learn: Bool) {
         let n = w * h
         if residual == nil || residual!.count != n { residual = [Float](repeating: 0, count: n); residualLearnedFrames = 0 }
+        guard learn else {
+            for i in 0..<n { img[i] -= residual![i] }
+            measurePixelNoise(img)
+            return
+        }
         var y = img
         for i in 0..<n { y[i] -= residual![i] }
         // 5x5 box blur (edge-clamped) for the flatness test
@@ -887,7 +929,7 @@ final class FrameProcessor: @unchecked Sendable {
                     - (at(y, r - 1, c - 1) + at(y, r - 1, c + 1) + at(y, r + 1, c - 1) + at(y, r + 1, c + 1)) * 0.0625
             }
         }
-        let a: Float = residualLearnedFrames < 100 ? 0.05 : 0.005
+        let a: Float = residualLearnedFrames < 100 ? 0.05 : 0.01
         for r in 0..<h {
             for c in 0..<w {
                 let i = r * w + c
@@ -908,15 +950,7 @@ final class FrameProcessor: @unchecked Sendable {
         residualLearnedFrames += 1
         unsavedLearnedFrames += 1
         if unsavedLearnedFrames >= 250 { flushPattern() }
-        var res = [Float](); res.reserveCapacity(n / 4)
-        for r in stride(from: 2, to: h - 2, by: 2) {
-            for c in stride(from: 2, to: w - 2, by: 2) {
-                let i = r * w + c
-                res.append(abs(img[i] - (img[i - 1] + img[i + 1] + img[i - w] + img[i + w]) / 4))
-            }
-        }
-        res.sort()
-        lastPixelNoise = res[res.count / 2]
+        measurePixelNoise(img)
     }
 
     /// Scene-based removal of the remaining pixel pattern, a port of the vendor's silent shutterless NUC
@@ -976,15 +1010,7 @@ final class FrameProcessor: @unchecked Sendable {
             }
             ssnPrev = x
         }
-        var res = [Float](); res.reserveCapacity(n / 4)
-        for r in stride(from: 2, to: h - 2, by: 2) {
-            for c in stride(from: 2, to: w - 2, by: 2) {
-                let i = r * w + c
-                res.append(abs(img[i] - (img[i - 1] + img[i + 1] + img[i - w] + img[i + w]) / 4))
-            }
-        }
-        res.sort()
-        lastPixelNoise = res[res.count / 2]
+        measurePixelNoise(img)
     }
 
     /// v -= (left + right + up + down + 5 v) * 455 / 4096, the vendor's periodic high-pass of the SSN correction.
