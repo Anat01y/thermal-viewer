@@ -22,8 +22,15 @@
 	<string>1</string>
 	<key>LSSupportsOpeningDocumentsInPlace</key>
 	<true/>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
 	<key>NSCameraUsageDescription</key>
 	<string>Shows the phone camera next to or blended with the thermal image.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Lets AI assistants on your network read temperatures and set warnings, when you allow it in settings.</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>Saves thermal snapshots to your photo library.</string>
 	<key>UIBackgroundModes</key>

@@ -81,10 +81,13 @@ struct ContentView: View {
         .sheet(isPresented: $showSettings) { SettingsView(showFusionCalibration: $showFusionCalibration).environmentObject(model) }
         .sheet(isPresented: $showGallery) {
             GalleryView(directory: ThermalModel.mediaDirectory, settings: model.settings, measurement: model.measurement)
+                .modifier(MCPApprovalAlert(mcp: model.mcp))
         }
         .fullScreenCover(isPresented: $showFusionCalibration) {
             FusionCalibrationView(settings: $model.fusion, camera: model.camera, thermalImage: model.frame?.image)
+                .modifier(MCPApprovalAlert(mcp: model.mcp))
         }
+        .modifier(MCPApprovalAlert(mcp: model.mcp))
         .alert("Lens-cover calibration", isPresented: $showCalibrate) {
             Button("Start") { model.startCalibration() }
             Button("Cancel", role: .cancel) {}
@@ -258,5 +261,22 @@ struct PiPButton: View {
         }
         .disabled(!pip.isActive && !pip.isPossible)
         .accessibilityLabel(pip.isActive ? "Close floating window" : "Open floating window")
+    }
+}
+
+/// Asks the user whether an AI assistant (MCP client) on the network may connect. Attached to every presented screen,
+/// since an alert cannot show from under a sheet.
+struct MCPApprovalAlert: ViewModifier {
+    @ObservedObject var mcp: ThermalMCPServer
+
+    func body(content: Content) -> some View {
+        let request = mcp.pendingApprovals.first
+        content.alert("Allow AI assistant?", isPresented: Binding(get: { request != nil }, set: { _ in }), presenting: request) { a in
+            Button("Allow") { mcp.decide(a.id, allow: true) }
+            Button("Always allow") { mcp.decide(a.id, allow: true, always: true) }
+            Button("Deny", role: .cancel) { mcp.decide(a.id, allow: false) }
+        } message: { a in
+            Text("\(a.client) on \(a.address) wants to read temperatures and the thermal image, and to set up warnings.")
+        }
     }
 }

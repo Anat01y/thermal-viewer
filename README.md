@@ -20,6 +20,9 @@ Each camera's factory calibration is read from the camera at runtime.
 | Highlight a temperature band; high and low temperature alarms | ✓ | ✓ |
 | Snapshots with raw data, recordings, gallery, PDF report, MP4 export | ✓ | ✓ |
 | Phone camera: picture in picture, fusion, edge overlay, alignment calibration | – | ✓ |
+| Floating window over other apps (system Picture in Picture) | – | ✓ |
+| High temperature range (100…650 °C), automatic or manual | ✓ | ✓ |
+| AI agents over MCP: read temperatures, set warnings, get notified ([docs/AI_AGENTS.md](docs/AI_AGENTS.md)) | – | ✓ |
 
 ## Layout
 
@@ -30,6 +33,9 @@ Each camera's factory calibration is read from the camera at runtime.
   Accessory over the Lightning adapter.
 - `docs/PROTOCOL.md`: the camera protocol: frame layout, USB and accessory commands, files and calibration.
 - `docs/TEMPERATURE.md`: how image counts become temperatures.
+- `docs/AI_AGENTS.md`: the MCP server for AI agents (tools, warnings, notifications, webhooks).
+- `tools/thermal_mcp_bridge.py`: stdio bridge to the app's MCP server, for local-only MCP clients and Claude Code
+  channels.
 
 ## Building
 

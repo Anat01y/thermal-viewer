@@ -38,6 +38,8 @@ targets:
         group: Shared
       - path: ../ThermalViewer/Sources/ThermalViewer/Rules.swift
         group: Shared
+      - path: ../ThermalViewer/Sources/ThermalViewer/MCPServer.swift
+        group: Shared
     info:
       path: App/Info.plist
       properties:
@@ -51,6 +53,9 @@ targets:
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
         NSPhotoLibraryAddUsageDescription: "Saves thermal snapshots to your photo library."
+        # Webhooks to agents on the local network may be plain http.
+        NSAppTransportSecurity: {NSAllowsLocalNetworking: true}
+        NSLocalNetworkUsageDescription: "Lets AI assistants on your network read temperatures and set warnings, when you allow it in settings."
         NSCameraUsageDescription: "Shows the phone camera next to or blended with the thermal image."
         UIStatusBarStyle: UIStatusBarStyleLightContent
     settings:

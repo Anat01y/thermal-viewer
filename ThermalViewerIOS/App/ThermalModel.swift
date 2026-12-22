@@ -4,6 +4,7 @@ import Foundation
 import Photos
 import AudioToolbox
 import UIKit
+import UserNotifications
 
 @MainActor
 final class ThermalModel: ObservableObject {
@@ -47,6 +48,20 @@ final class ThermalModel: ObservableObject {
         didSet { pip.startsAutomatically = pipAuto; UserDefaults.standard.set(pipAuto, forKey: "pipAuto") }
     }
     private var lastAlarmFeedback = Date.distantPast
+    /// MCP server for AI assistants on the local network (off unless enabled in settings).
+    let mcp = ThermalMCPServer()
+    @Published var mcpEnabled = UserDefaults.standard.bool(forKey: "mcpEnabled") {
+        didSet {
+            UserDefaults.standard.set(mcpEnabled, forKey: "mcpEnabled")
+            if mcpEnabled {
+                mcp.start()
+                UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
+            } else { mcp.stop() }
+        }
+    }
+    /// Names of AI-set warnings that are currently triggered.
+    @Published var aiAlert: String?
+    private let notificationPresenter = NotificationPresenter()
     private nonisolated(unsafe) var recorder: RecordingWriter?
     private var recordingBase: URL?
     @Published var settings = ProcessingSettings() {
@@ -86,6 +101,54 @@ final class ThermalModel: ObservableObject {
     init() {
         pip.startsAutomatically = pipAuto
         pip.onStopInBackground = { [weak self] in self?.stopForBackground() }
+        UNUserNotificationCenter.current().delegate = notificationPresenter
+        mcp.statusProvider = { [weak self] in self?.mcpStatus() ?? [:] }
+        mcp.onEvent = { [weak self] e, w in self?.mcpEvent(e, w) }
+        // Connection requests while the app is not on screen (floating window): a notification with the answers.
+        let center = UNUserNotificationCenter.current()
+        center.setNotificationCategories([UNNotificationCategory(identifier: "mcp-approval", actions: [
+            UNNotificationAction(identifier: "allow", title: "Allow"),
+            UNNotificationAction(identifier: "always", title: "Always allow"),
+            UNNotificationAction(identifier: "deny", title: "Deny", options: .destructive),
+        ], intentIdentifiers: [])])
+        mcp.onApprovalRequest = { a in
+            guard UIApplication.shared.applicationState != .active else { return }
+            let content = UNMutableNotificationContent()
+            content.title = "Allow AI assistant?"
+            content.body = "\(a.client) on \(a.address) wants to read temperatures and set up warnings. Press and hold to answer."
+            content.categoryIdentifier = "mcp-approval"
+            content.userInfo = ["approval": a.id.uuidString]
+            content.sound = .default
+            content.interruptionLevel = .timeSensitive
+            center.add(UNNotificationRequest(identifier: "mcp-approval-\(a.id.uuidString)", content: content, trigger: nil))
+        }
+        mcp.onApprovalDecided = { a in
+            center.removeDeliveredNotifications(withIdentifiers: ["mcp-approval-\(a.id.uuidString)"])
+            center.removePendingNotificationRequests(withIdentifiers: ["mcp-approval-\(a.id.uuidString)"])
+        }
+        notificationPresenter.onAction = { [weak self] action, info in
+            guard let self, let s = info["approval"] as? String, let id = UUID(uuidString: s) else { return }
+            switch action {
+            case "allow": self.mcp.decide(id, allow: true)
+            case "always": self.mcp.decide(id, allow: true, always: true)
+            case "deny": self.mcp.decide(id, allow: false)
+            default: break   // opened the app: the dialog asks there
+            }
+        }
+        mcp.$triggered.combineLatest(mcp.$warnings)
+            .map { t, ws in let n = ws.filter { t.contains($0.id) }.map(\.name); return n.isEmpty ? nil : n.joined(separator: ", ") }
+            .removeDuplicates()
+            .assign(to: &$aiAlert)
+        if mcpEnabled { mcp.start() }
+        NotificationCenter.default.addObserver(forName: UIApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.mcpEnabled else { return }
+                self.mcp.announce("app_terminating", message: "The thermal camera app is quitting: monitoring stops until it is opened again.",
+                                  stopsMonitoring: true)
+                // Give the notification streams and webhooks a moment to go out.
+                RunLoop.main.run(until: Date().addingTimeInterval(1.5))
+            }
+        }
         let (writes, acc) = (registerWrites.stream, accessory)
         Task { @MainActor in
             for await regs in writes {
@@ -118,6 +181,8 @@ final class ThermalModel: ObservableObject {
         NSLog("ThermalViewer: connected %@ %@", a.modelNumber, a.serialNumber)
         cameraName = "HIKMICRO \(a.modelNumber)"
         serial = a.serialNumber
+        mcp.announce("camera_connected", message: "Thermal camera \(a.modelNumber) connected; monitoring starts when frames arrive.",
+                     stopsMonitoring: false)
         status = "Starting \(a.modelNumber)…"
         let cal = CalibrationStore.load(serial: a.serialNumber)
         updateCalibrationInfo(cal)
@@ -172,6 +237,8 @@ final class ThermalModel: ObservableObject {
     }
 
     private func disconnected() {
+        mcp.announce("camera_disconnected", message: "The thermal camera was disconnected from the device: warnings are not evaluated until it is connected again.",
+                     stopsMonitoring: true)
         if recordingSince != nil { stopRecording() }
         queue.async { [processor] in processor.flushPattern() }
         connectionGeneration += 1
@@ -297,6 +364,7 @@ final class ThermalModel: ObservableObject {
     }
 
     private func stopForBackground() {
+        announceWithTime("app_paused", "The thermal camera app left the screen: monitoring, events and tool calls pause until it is opened again.")
         appActive = false
         if fusion.mode.usesCamera { camera.stop() }
         guard streaming else { return }
@@ -306,6 +374,7 @@ final class ThermalModel: ObservableObject {
 
     func resume() {
         appActive = true
+        if mcpEnabled { mcp.restartIfNeeded() }
         if fusion.mode.usesCamera { camera.start() }
         if !accessory.isConnected { accessory.connectIfPresent(); return }
         guard !streaming else { return }
@@ -434,6 +503,7 @@ final class ThermalModel: ObservableObject {
             self.frame = processed
             self.fps = fps
             self.checkAlarm(processed)
+            self.mcp.update(frame: processed, rules: self.rules)
             // Full rate while the floating window is open or may open by itself; otherwise just enough to keep content.
             if ThermalPiP.isSupported, self.pip.isActive || self.pipAuto || Date().timeIntervalSince(self.lastPipPush) > 0.5 {
                 self.lastPipPush = Date()
@@ -442,6 +512,58 @@ final class ThermalModel: ObservableObject {
             if self.status.hasPrefix("Starting") { self.status = "" }
             self.queue.async { self.busy = false }
         }
+    }
+
+    // MARK: AI assistants (MCP)
+
+    private func mcpStatus() -> [String: Any] {
+        let m = measurement
+        var d: [String: Any] = [
+            "camera_connected": accessory.isConnected,
+            "camera": cameraName ?? "none",
+            "streaming": streaming,
+            "app_state": UIApplication.shared.applicationState == .active ? "foreground"
+                : pip.isActive ? "background, floating window open" : "background (camera stream stopped)",
+            "fps": (fps * 10).rounded() / 10,
+            "temperature_range_setting": settings.temperatureRange.label,
+            "factory_calibration": factoryStatus,
+            "measurement": [
+                "emissivity": m.emissivity, "reflected_temperature_c": m.reflectedTemp, "distance_m": m.distance,
+                "humidity_percent": m.humidity, "ambient_c": m.ambientAuto ? "automatic" as Any : m.ambient as Any,
+                "offset_c": m.offset,
+            ] as [String: Any],
+            "display_unit": m.unit,
+        ]
+        var alarms: [String: Any] = [:]
+        if m.alarmHighOn { alarms["high_c"] = m.alarmHigh }
+        if m.alarmLowOn { alarms["low_c"] = m.alarmLow }
+        if !alarms.isEmpty { d["app_alarms"] = alarms }
+        if let alarm { d["app_alarm_active"] = alarm }
+        return d
+    }
+
+    /// Sends an event that the app is about to stop monitoring, with a few seconds of background time so the
+    /// notification streams and webhooks deliver it before iOS suspends the app.
+    private func announceWithTime(_ type: String, _ message: String) {
+        guard mcpEnabled else { return }
+        let task = UIApplication.shared.beginBackgroundTask(withName: "thermal-mcp-event")
+        mcp.announce(type, message: message, stopsMonitoring: true)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
+            if task != .invalid { UIApplication.shared.endBackgroundTask(task) }
+        }
+    }
+
+    private func mcpEvent(_ e: ThermalEvent, _ w: ThermalWarning?) {
+        guard let w, w.notifyDevice, e.type == "warning_triggered" || e.type == "warning_cleared" else { return }
+        let triggered = e.type == "warning_triggered"
+        if triggered, UIApplication.shared.applicationState == .active {
+            UINotificationFeedbackGenerator().notificationOccurred(.warning)
+        }
+        let content = UNMutableNotificationContent()
+        content.title = triggered ? "⚠️ \(w.name)" : "\(w.name): back to normal"
+        content.body = e.message
+        if triggered { content.sound = .default; content.interruptionLevel = .timeSensitive }
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "thermal-warning-\(e.seq)", content: content, trigger: nil))
     }
 
     private func checkAlarm(_ f: ProcessedFrame) {
@@ -593,5 +715,25 @@ final class ThermalModel: ObservableObject {
             let d = w.duration
             Task { @MainActor in self.toast = String(format: "Recorded %.1f s", d) }
         }
+    }
+}
+
+/// Shows warning notifications as banners while the app is on screen too, and passes on notification answers.
+final class NotificationPresenter: NSObject, UNUserNotificationCenterDelegate {
+    @MainActor var onAction: ((String, [AnyHashable: Any]) -> Void)?
+
+    func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
+                                withCompletionHandler completionHandler: @escaping () -> Void) {
+        let action = response.actionIdentifier
+        let info = response.notification.request.content.userInfo
+        Task { @MainActor in
+            self.onAction?(action, info)
+            completionHandler()
+        }
+    }
+
+    func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
+                                withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
+        completionHandler([.banner, .list, .sound])
     }
 }

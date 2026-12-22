@@ -116,6 +116,7 @@ struct SettingsView: View {
                         Text("Keeps the live thermal image with its readings on screen over other apps. Open it any time with the button next to the view menu.")
                     }
                 }
+                MCPSettingsSection(mcp: model.mcp, enabled: $model.mcpEnabled)
                 Section("On-screen readings") {
                     Toggle("Hottest point", isOn: $model.measurement.showMax)
                     Toggle("Coldest point", isOn: $model.measurement.showMin)
@@ -167,6 +168,7 @@ struct SettingsView: View {
                 Text("Cover the lens with something uniform (a lens cap or a piece of plastic) and keep it still for about 2 seconds.")
             }
         }
+        .modifier(MCPApprovalAlert(mcp: model.mcp))
     }
 
     private var measurementSection: some View {
@@ -221,5 +223,97 @@ struct SettingsView: View {
         } header: { Text("Calibration") } footer: {
             Text("Optional. The factory tables work without it. A lens-cover calibration gives a cleaner image at the current sensor temperature.")
         }
+    }
+}
+
+/// Settings for the MCP server: AI assistants on the local network read temperatures and set warnings.
+struct MCPSettingsSection: View {
+    @ObservedObject var mcp: ThermalMCPServer
+    @Binding var enabled: Bool
+    @State private var copied: String?
+
+    var body: some View {
+        Section {
+            Toggle("Allow AI assistants on this network", isOn: $enabled)
+            if enabled {
+                let addresses = ThermalMCPServer.localAddresses()
+                if let e = mcp.listenError {
+                    Text("Server error: \(e)").font(.footnote).foregroundStyle(.red)
+                } else if addresses.isEmpty {
+                    Text("No Wi-Fi address: connect this device to the same network as the computer running the assistant.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                ForEach(addresses, id: \.self) { a in
+                    LabeledContent("Address") { Text(url(a)).font(.caption.monospaced()).textSelection(.enabled) }
+                }
+                if let a = addresses.first {
+                    Button(copied == "cmd" ? "Copied" : "Copy Claude Code command") {
+                        UIPasteboard.general.string = "claude mcp add --transport http thermal \(url(a))"
+                        copied = "cmd"
+                    }
+                    Button(copied == "url" ? "Copied" : "Copy address") { UIPasteboard.general.string = url(a); copied = "url" }
+                }
+                LabeledContent("Activity", value: activity)
+                Button("Disconnect all assistants", role: .destructive) { mcp.disconnectAll() }
+            }
+        } header: { Text("AI assistants (MCP)") } footer: {
+            Text("An AI assistant on the same Wi-Fi (an MCP client such as Claude Code) can read temperatures and the thermal image, and set up warnings that notify you here and the assistant. Each new assistant needs your approval on this device. Monitoring runs while the app is open or in its floating window.")
+        }
+        if enabled, !mcp.trusted.isEmpty {
+            Section {
+                ForEach(mcp.trusted) { t in
+                    LabeledContent(t.client, value: t.address)
+                }
+                .onDelete { offsets in
+                    let ids = offsets.map { mcp.trusted[$0].id }
+                    for id in ids { mcp.removeTrusted(id) }
+                }
+            } header: { Text("Always allowed") } footer: {
+                Text("These connect without asking. Swipe left to remove. Approval goes by the computer's network address and the assistant's name, so only trust computers on a network you control.")
+            }
+        }
+        if enabled, !mcp.warnings.isEmpty {
+            Section {
+                ForEach(mcp.warnings) { w in
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack {
+                            if mcp.triggered.contains(w.id) { Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange) }
+                            Text(w.name)
+                            if !w.enabled { Text("off").font(.caption).foregroundStyle(.secondary) }
+                        }
+                        Text(w.summary).font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                .onDelete { offsets in
+                    let ids = offsets.map { mcp.warnings[$0].id }
+                    for id in ids { mcp.deleteWarning(id) }
+                }
+            } header: { Text("Warnings set by AI") } footer: { Text("Swipe left to delete.") }
+        }
+        if enabled, !mcp.webhooks.isEmpty {
+            Section {
+                ForEach(mcp.webhooks) { h in
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(h.url).font(.caption.monospaced()).lineLimit(1).truncationMode(.middle)
+                        Text(h.lastResult ?? "Nothing sent yet").font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                .onDelete { offsets in
+                    let ids = offsets.map { mcp.webhooks[$0].id }
+                    for id in ids { mcp.deleteWebhook(id) }
+                }
+            } header: { Text("Webhooks set by AI") } footer: {
+                Text("Every warning event is sent to these addresses while monitoring runs. Swipe left to delete.")
+            }
+        }
+    }
+
+    private func url(_ address: String) -> String { "http://\(address):\(ThermalMCPServer.port)/mcp" }
+
+    private var activity: String {
+        guard let t = mcp.lastRequest else { return mcp.running ? "Waiting for a connection" : "Starting…" }
+        var s = (mcp.lastClient ?? "Client") + ", " + t.formatted(.relative(presentation: .named))
+        if mcp.listeners > 0 { s += " · listening" }
+        return s
     }
 }
