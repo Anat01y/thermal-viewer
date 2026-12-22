@@ -253,7 +253,7 @@ final class FrameProcessor: @unchecked Sendable {
             guard patternSerial != oldValue else { return }
             // Keep what was learned for the previous camera before switching (camera swap).
             if let old = oldValue { flushPattern(serial: patternKey(old, patternVariant)) }
-            residual = patternSerial.flatMap { FactoryTables.loadPattern(serial: patternKey($0, patternVariant), count: w * h) }
+            residual = patternSerial.flatMap { loadLearnedPattern(patternKey($0, patternVariant)) }
             residualLearnedFrames = residual == nil ? 0 : 100
             unsavedLearnedFrames = 0
             motionRef = nil
@@ -272,12 +272,44 @@ final class FrameProcessor: @unchecked Sendable {
         guard v != patternVariant else { return }
         if let sn = patternSerial { flushPattern(serial: patternKey(sn, patternVariant)) }
         patternVariant = v
-        residual = patternSerial.flatMap { FactoryTables.loadPattern(serial: patternKey($0, v), count: w * h) }
+        residual = patternSerial.flatMap { loadLearnedPattern(patternKey($0, v)) }
         residualLearnedFrames = residual == nil ? 0 : 100
         unsavedLearnedFrames = 0
         motionRef = nil
         ssnStatic = nil; ssnPrev = nil; ssnResetFPA = nil
     }
+    /// A saved learned pattern, unless it holds scene structure: the sensor's own pattern is white (neighbouring
+    /// pixels unrelated), while scenes burned in by earlier versions (learning while the camera was still) left
+    /// edges and blobs that show as lines on a plain wall. Such a pattern is dropped and learned again.
+    private func loadLearnedPattern(_ key: String) -> [Float]? {
+        guard let p = FactoryTables.loadPattern(serial: key, count: w * h) else { return nil }
+        let c = Self.patternStructure(p, width: w)
+        guard c <= 0.06 else {
+            NSLog("ThermalViewer: learned pattern %@ holds scene structure (neighbour correlation %.3f); learning it again", key, c)
+            return nil
+        }
+        return p
+    }
+
+    /// Mean correlation of each pixel with its right and lower neighbours (about 0 for a white pattern).
+    static func patternStructure(_ p: [Float], width w: Int) -> Float {
+        let h = p.count / w
+        guard h > 1, w > 1 else { return 0 }
+        let mean = p.reduce(0, +) / Float(p.count)
+        var v: Float = 0, c: Float = 0
+        for r in 0..<(h - 1) {
+            for x in 0..<(w - 1) {
+                let a = p[r * w + x] - mean
+                v += a * a
+                c += a * ((p[r * w + x + 1] - mean) + (p[(r + 1) * w + x] - mean)) / 2
+            }
+        }
+        return v > 0 ? c / v : 0
+    }
+
+    /// The learned pattern (for tests and diagnostics).
+    var learnedPattern: [Float]? { residual }
+
     /// Learned frames not yet written to disk.
     private var unsavedLearnedFrames = 0
     /// Write the learned pattern now if anything new was learned (call on disconnect, background, quit).
@@ -943,10 +975,13 @@ final class FrameProcessor: @unchecked Sendable {
                 if line < 0.6 * abs(v) { residual![i] += a * v }
             }
         }
+        // Slow leak (time constant ~2000 learned frames, about 80 s of moving): the high-pass teaching signal hardly
+        // sees smooth shapes, so without it they drift in as faint blobs over minutes of use and are never
+        // corrected. The real pattern is taught again all the time and stays (at ~95 % strength).
         var sum: Float = 0
         for i in 0..<n { sum += residual![i] }
         let mean = sum / Float(n)
-        for i in 0..<n { residual![i] -= mean; img[i] -= residual![i] }
+        for i in 0..<n { residual![i] = (residual![i] - mean) * 0.9995; img[i] -= residual![i] }
         residualLearnedFrames += 1
         unsavedLearnedFrames += 1
         if unsavedLearnedFrames >= 250 { flushPattern() }

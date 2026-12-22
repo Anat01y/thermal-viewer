@@ -15,6 +15,8 @@ final class ThermalPiP: NSObject, ObservableObject {
     @Published private(set) var isPossible = false
     /// Called when the floating window closes while the app is in the background (the stream can stop then).
     var onStopInBackground: () -> Void = {}
+    /// Called as the floating window opens, to draw the newest frame into it at once.
+    var onWillStart: () -> Void = {}
 
     let displayLayer = AVSampleBufferDisplayLayer()
     private var controller: AVPictureInPictureController?
@@ -65,7 +67,22 @@ final class ThermalPiP: NSObject, ObservableObject {
         displayLayer.enqueue(sample)
     }
 
-    private func render(_ f: ProcessedFrame, _ m: MeasurementSettings, _ alarm: Bool) -> CVPixelBuffer? {
+    /// Replaces the last frame with a message (camera disconnected), so the floating window does not keep showing a
+    /// frozen image.
+    func showMessage(_ text: String) {
+        guard controller != nil, let pb = canvas({ rect in
+            UIColor.black.setFill(); UIRectFill(rect)
+            let style = NSMutableParagraphStyle(); style.alignment = .center
+            let attrs: [NSAttributedString.Key: Any] = [.font: UIFont.systemFont(ofSize: 34, weight: .semibold),
+                                                        .foregroundColor: UIColor.lightGray, .paragraphStyle: style]
+            (text as NSString).draw(in: CGRect(x: 20, y: rect.midY - 24, width: rect.width - 40, height: 48), withAttributes: attrs)
+        }), let sample = sampleBuffer(pb) else { return }
+        displayLayer.flush()
+        displayLayer.enqueue(sample)
+    }
+
+    /// A pixel buffer of the window's size, drawn with UIKit (origin top left).
+    private func canvas(_ draw: (CGRect) -> Void) -> CVPixelBuffer? {
         let n = Self.size
         if pool == nil {
             let attrs: [String: Any] = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
@@ -86,8 +103,18 @@ final class ThermalPiP: NSObject, ObservableObject {
         // UIKit coordinates (origin top-left) so text and images draw upright.
         ctx.translateBy(x: 0, y: CGFloat(n)); ctx.scaleBy(x: 1, y: -1)
         UIGraphicsPushContext(ctx)
-        defer { UIGraphicsPopContext() }
-        let rect = CGRect(x: 0, y: 0, width: n, height: n)
+        draw(CGRect(x: 0, y: 0, width: n, height: n))
+        UIGraphicsPopContext()
+        return pb
+    }
+
+    private func render(_ f: ProcessedFrame, _ m: MeasurementSettings, _ alarm: Bool) -> CVPixelBuffer? {
+        canvas { rect in draw(f, m, alarm, rect) }
+    }
+
+    private func draw(_ f: ProcessedFrame, _ m: MeasurementSettings, _ alarm: Bool, _ rect: CGRect) {
+        let n = Int(rect.width)
+        guard let ctx = UIGraphicsGetCurrentContext() else { return }
         UIColor.black.setFill(); UIRectFill(rect)
         ctx.interpolationQuality = f.image.width > f.width ? .high : .none
         UIImage(cgImage: f.image).draw(in: rect)
@@ -123,7 +150,6 @@ final class ThermalPiP: NSObject, ObservableObject {
             let border = UIBezierPath(rect: rect.insetBy(dx: 5, dy: 5)); border.lineWidth = 10
             UIColor.systemRed.setStroke(); border.stroke()
         }
-        return pb
     }
 
     private func sampleBuffer(_ pb: CVPixelBuffer) -> CMSampleBuffer? {
@@ -149,7 +175,7 @@ final class ThermalPiP: NSObject, ObservableObject {
 
 extension ThermalPiP: AVPictureInPictureControllerDelegate {
     nonisolated func pictureInPictureControllerWillStartPictureInPicture(_ c: AVPictureInPictureController) {
-        Task { @MainActor in self.isActive = true }
+        Task { @MainActor in self.isActive = true; self.onWillStart() }
     }
     nonisolated func pictureInPictureControllerDidStopPictureInPicture(_ c: AVPictureInPictureController) {
         Task { @MainActor in

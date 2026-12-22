@@ -101,6 +101,11 @@ final class ThermalModel: ObservableObject {
     init() {
         pip.startsAutomatically = pipAuto
         pip.onStopInBackground = { [weak self] in self?.stopForBackground() }
+        pip.onWillStart = { [weak self] in
+            guard let self, let f = self.frame else { return }
+            self.lastPipPush = Date()
+            self.pip.push(f, measurement: self.measurement, alarm: self.alarm != nil)
+        }
         UNUserNotificationCenter.current().delegate = notificationPresenter
         mcp.statusProvider = { [weak self] in self?.mcpStatus() ?? [:] }
         mcp.onEvent = { [weak self] e, w in self?.mcpEvent(e, w) }
@@ -252,6 +257,8 @@ final class ThermalModel: ObservableObject {
         cameraName = nil
         serial = nil
         frame = nil
+        if ThermalPiP.isSupported { pip.showMessage("Camera disconnected") }
+        lastPipPush = .distantPast
         backgroundProgress = nil
         status = "Connect the P09 through the Lightning to USB adapter"
     }
@@ -500,12 +507,15 @@ final class ThermalModel: ObservableObject {
         }
         busy = true
         Task { @MainActor in
+            // A frame still in flight when the camera was unplugged must not bring back its image.
+            guard self.accessory.isConnected else { self.queue.async { self.busy = false }; return }
             self.frame = processed
             self.fps = fps
             self.checkAlarm(processed)
             self.mcp.update(frame: processed, rules: self.rules)
-            // Full rate while the floating window is open or may open by itself; otherwise just enough to keep content.
-            if ThermalPiP.isSupported, self.pip.isActive || self.pipAuto || Date().timeIntervalSince(self.lastPipPush) > 0.5 {
+            // Drawn for the floating window only while it is open; when closed, a frame now and then keeps the layer
+            // ready to open (it gets the newest frame as it opens).
+            if ThermalPiP.isSupported, self.pip.isActive || Date().timeIntervalSince(self.lastPipPush) > 5 {
                 self.lastPipPush = Date()
                 self.pip.push(processed, measurement: self.measurement, alarm: self.alarm != nil)
             }

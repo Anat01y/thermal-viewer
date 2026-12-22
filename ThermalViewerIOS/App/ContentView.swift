@@ -16,7 +16,11 @@ struct ContentView: View {
             ZStack {
                 Color.black
                 // Content source of the floating window; must be in the view hierarchy, covered by the live view.
-                if ThermalPiP.isSupported { PiPLayerHost(layer: model.pip.displayLayer) }
+                if ThermalPiP.isSupported {
+                    PiPLayerHost(layer: model.pip.displayLayer)
+                    // Without a live image nothing covers it: hide its last frame.
+                    if model.frame == nil { Color.black }
+                }
                 if let f = model.frame {
                     FusionView(mode: model.fusion.mode, settings: model.fusion, camera: model.camera, thermalImage: f.image,
                                thermal: {
