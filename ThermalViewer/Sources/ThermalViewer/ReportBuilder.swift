@@ -75,7 +75,7 @@ enum ReportBuilder {
             ("Reflected temperature", String(format: "%.1f °C", m.reflectedTemp)),
             ("Distance", String(format: "%.1f m", m.distance)),
             ("Humidity", String(format: "%.0f %%", m.humidity)),
-            ("Range", m.highRange ? "High temperature" : "Normal"),
+            ("Range", f.highRange ? "High temperature" : "Normal"),
             ("Palette", settings.palette.rawValue),
             ("Correction", f.mode.rawValue),
             ("Sensor temperature", String(format: "%.1f °C", f.fpaTemp)),

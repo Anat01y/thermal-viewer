@@ -44,6 +44,9 @@ struct ProcessingSettings: Equatable, Codable {
     /// Upscale with the system's on-device super-resolution model instead of bicubic (display only; needs
     /// macOS / iOS 26 and supported hardware, otherwise bicubic is used).
     var aiUpscale: Bool = false
+    /// Camera temperature range: normal (up to ~150 °C), high (up to ~650 °C), or automatic as the vendor app
+    /// (switch up above 150 °C, down below 130 °C). Needs the vendor sensor setup.
+    var temperatureRange: TemperatureRange = .auto
     /// Vendor-style temporal noise filter (3DNR TNF) on the measured values.
     var temporalFilter: Bool = true
     /// Smallest automatic display span, in counts (about 25 counts per °C).
@@ -92,12 +95,25 @@ struct ProcessingSettings: Equatable, Codable {
         spatialStrength = (try? c.decode(Double.self, forKey: .spatialStrength)) ?? d.spatialStrength
         temporalFilter = (try? c.decode(Bool.self, forKey: .temporalFilter)) ?? d.temporalFilter
         aiUpscale = (try? c.decode(Bool.self, forKey: .aiUpscale)) ?? d.aiUpscale
+        temperatureRange = (try? c.decode(TemperatureRange.self, forKey: .temperatureRange)) ?? d.temperatureRange
     }
     private enum LegacyKeys: String, CodingKey { case autoRange }
     /// Noise reduction level for the UI: 0 = off, else spatial window in noise multiples.
     var noiseReduction: Double {
         get { spatialFilter ? spatialStrength : 0 }
         set { spatialFilter = newValue > 0; if newValue > 0 { spatialStrength = newValue } }
+    }
+}
+
+enum TemperatureRange: String, CaseIterable, Identifiable, Codable {
+    case auto = "Auto", normal = "Normal", high = "High"
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .auto: return "Automatic"
+        case .normal: return "Normal (−20…150 °C)"
+        case .high: return "High temperature (100…650 °C)"
+        }
     }
 }
 
@@ -140,6 +156,8 @@ struct ProcessedFrame {
     var raw: RawFrame
     /// Counts -> °C for this frame (nil when no radiometric calibration is available).
     var celsius: ((Float) -> Float)?
+    /// The camera was in its high temperature range.
+    var highRange = false
 
     func value(at p: PixelPoint) -> Float? {
         guard p.x >= 0, p.y >= 0, p.x < width, p.y < height else { return nil }
@@ -194,13 +212,33 @@ final class FrameProcessor: @unchecked Sendable {
     private var vendorBase = -1
     private var vendorBaseCav = 0
     private var vendorColOff: [Float]?
-    /// Called (on the processing queue) when the vendor path selects another base: the camera's register 8
-    /// must then be set to the base's platform value, as the vendor app does.
-    var onSensorPlatform: ((Int) -> Void)?
+    /// Called (on the processing queue) with sensor registers to write, in order: the platform byte when the vendor
+    /// path selects another base (register 8, or 9 in the high range), and the whole set on a range switch.
+    var onSensorRegisters: (([(reg: Int, value: Int)]) -> Void)?
+    /// The camera's responsivity factor (NUC_PARAM type 1 slot 0), needed for the range-switch registers.
+    var responsivity: Float?
+    /// High temperature range tables (second table of the background file).
+    var factoryBases2: [FactoryNUC.Base]?
     /// Select the base again on the next frame (and report its platform value): after (re)configuring the sensor.
-    func forceBaseReselect() { vendorBase = -1 }
-    /// True when the last frame was corrected with the vendor formula (camera registers configured).
+    func forceBaseReselect() { vendorBase = -1; rangeFailures = 0 }
+    /// True when the last frame was corrected with the vendor formula (camera registers configured, either range).
     private(set) var sensorConfigured = false
+    /// True when the last processed frame was in the high temperature range.
+    private(set) var sensorHighRange = false
+    // Range switching: frames still to hold (last good image shown) while the sensor settles, the range of the
+    // previous frame, the last switch request, and the requested range until the camera reports it.
+    private var holdFrames = 0
+    private var lastOutput: ProcessedFrame?
+    private var lastFrameHigh: Bool?
+    private var lastRangeRequest: Double = -100
+    private var pendingHigh: Bool?
+    /// Requests in a row that the camera did not follow; after 3 stop trying (each holds the image) until the
+    /// sensor is set up again.
+    private var rangeFailures = 0
+    /// No range switches meanwhile (set while a lens-cover calibration collects frames).
+    var rangeSwitchingPaused = false
+    /// Last time the platform byte was re-sent because the frame showed another value (high range: word 3 = reg 9).
+    private var lastPlatformFix: Double = -100
     private var ssnStatic: [Float]?
     private var ssnPrev: [Int32]?
     private var ssnChangedFraction: Float = 0
@@ -214,8 +252,8 @@ final class FrameProcessor: @unchecked Sendable {
         didSet {
             guard patternSerial != oldValue else { return }
             // Keep what was learned for the previous camera before switching (camera swap).
-            if let old = oldValue { flushPattern(serial: patternKey(old, vendor: patternVendor)) }
-            residual = patternSerial.flatMap { FactoryTables.loadPattern(serial: patternKey($0, vendor: patternVendor), count: w * h) }
+            if let old = oldValue { flushPattern(serial: patternKey(old, patternVariant)) }
+            residual = patternSerial.flatMap { FactoryTables.loadPattern(serial: patternKey($0, patternVariant), count: w * h) }
             residualLearnedFrames = residual == nil ? 0 : 100
             unsavedLearnedFrames = 0
             motionRef = nil
@@ -224,13 +262,17 @@ final class FrameProcessor: @unchecked Sendable {
     }
     /// The pattern left after the vendor-path correction (sensor registers configured) differs from the one after
     /// the default-register correction, so each is learned and saved separately (<serial>_v for the vendor path).
-    private var patternVendor = false
-    private func patternKey(_ serial: String, vendor: Bool) -> String { vendor ? serial + "_v" : serial }
-    private func selectPattern(vendor: Bool) {
-        guard vendor != patternVendor else { return }
-        if let sn = patternSerial { flushPattern(serial: patternKey(sn, vendor: patternVendor)) }
-        patternVendor = vendor
-        residual = patternSerial.flatMap { FactoryTables.loadPattern(serial: patternKey($0, vendor: vendor), count: w * h) }
+    /// The high range (other integration time and gain) has its own pattern too (<serial>_h).
+    private enum PatternVariant { case plain, vendor, high }
+    private var patternVariant = PatternVariant.plain
+    private func patternKey(_ serial: String, _ v: PatternVariant) -> String {
+        switch v { case .plain: return serial; case .vendor: return serial + "_v"; case .high: return serial + "_h" }
+    }
+    private func selectPattern(_ v: PatternVariant) {
+        guard v != patternVariant else { return }
+        if let sn = patternSerial { flushPattern(serial: patternKey(sn, patternVariant)) }
+        patternVariant = v
+        residual = patternSerial.flatMap { FactoryTables.loadPattern(serial: patternKey($0, v), count: w * h) }
         residualLearnedFrames = residual == nil ? 0 : 100
         unsavedLearnedFrames = 0
         motionRef = nil
@@ -240,7 +282,7 @@ final class FrameProcessor: @unchecked Sendable {
     private var unsavedLearnedFrames = 0
     /// Write the learned pattern now if anything new was learned (call on disconnect, background, quit).
     func flushPattern(serial: String? = nil) {
-        guard persistPattern, unsavedLearnedFrames > 0, let sn = serial ?? patternSerial.map({ patternKey($0, vendor: patternVendor) }),
+        guard persistPattern, unsavedLearnedFrames > 0, let sn = serial ?? patternSerial.map({ patternKey($0, patternVariant) }),
               let r = residual else { return }
         FactoryTables.savePattern(r, serial: sn)
         unsavedLearnedFrames = 0
@@ -263,10 +305,75 @@ final class FrameProcessor: @unchecked Sendable {
         ssnStatic = nil; ssnPrev = nil; ssnResetFPA = nil; temporalPrev = nil
         cavHistory = []; cavRejected = 0; vendorBase = -1; vendorColOff = nil
         speedLastCav = nil; speedStarted = false; speedRing = []
+        holdFrames = 0; lastOutput = nil; lastFrameHigh = nil; pendingHigh = nil; lastRangeRequest = -100; rangeFailures = 0
+    }
+
+    /// Measurement settings with the thermometry gear of the camera's current range.
+    private var rangeMeasurement: MeasurementSettings {
+        var m = measurement
+        m.highRange = sensorHighRange
+        return m
+    }
+
+    /// Asks for the other temperature range: writes the register set and holds the image while the sensor settles.
+    private func requestRange(high: Bool, time: Double) {
+        guard let k = responsivity, let regs = SensorSetup.registers(responsivity: k, high: high),
+              let write = onSensorRegisters else { return }
+        lastRangeRequest = time
+        pendingHigh = high
+        holdFrames = max(holdFrames, 15)
+        write(regs)
+    }
+
+    /// Range decision after each processed frame: manual setting, or the vendor's automatic rule on the frame
+    /// maximum (up above 150 °C, down below 130 °C, 1.5 s between switches).
+    private func decideRange(_ f: ProcessedFrame, time: Double) {
+        guard !rangeSwitchingPaused, settings.vendorSensorSetup, sensorConfigured, factoryBases2 != nil, responsivity != nil,
+              onSensorRegisters != nil, holdFrames == 0, let c = f.celsius else { return }
+        if let p = pendingHigh {
+            if p == sensorHighRange { pendingHigh = nil; rangeFailures = 0 }
+            else if time - lastRangeRequest > 3 || time < lastRangeRequest {
+                // Not taken effect: try again a few times.
+                pendingHigh = nil; rangeFailures += 1
+                if rangeFailures >= 3 { NSLog("ThermalViewer: camera did not change temperature range; giving up") }
+            } else { return }
+        }
+        guard rangeFailures < 3 else { return }
+        guard time - lastRangeRequest >= 1.5 || time < lastRangeRequest else { return }
+        let want: Bool
+        switch settings.temperatureRange {
+        case .normal: want = false
+        case .high: want = true
+        case .auto:
+            let maxC = c(f.maxValue)
+            want = sensorHighRange ? !(maxC < 130) : maxC > 150
+        }
+        if want != sensorHighRange { requestRange(high: want, time: time) }
     }
 
     func process(_ raw: RawFrame) -> ProcessedFrame? {
         guard raw.words.count == FrameLayout.wordCount else { return nil }
+        // Range switch seen in the frame metadata: start over on the new range's tables (the vendor re-runs its NUC
+        // init) and hold the last image while the sensor settles (garbage raw frames, then the platform write).
+        let frameHigh = Self.sensorHigh(raw)
+        if let last = lastFrameHigh, last != frameHigh, Self.sensorConfigured(raw) {
+            vendorBase = -1; vendorColOff = nil
+            smoothed = nil; temporalPrev = nil; agcLow = nil; agcHigh = nil
+            ssnStatic = nil; ssnPrev = nil; ssnResetFPA = nil; motionRef = nil
+            holdFrames = max(holdFrames, 12)
+        }
+        if Self.sensorConfigured(raw) { lastFrameHigh = frameHigh }
+        // Only with a live camera: gallery playback jumps between positions, where a hold would show another frame.
+        if holdFrames > 0, onSensorRegisters != nil, let last = lastOutput {
+            holdFrames -= 1
+            // Keep the base (and so the platform register) following the new range meanwhile.
+            if Self.sensorConfigured(raw), let b = frameHigh ? factoryBases2 : factoryBases {
+                selectVendorBase(raw, bases: b, high: frameHigh)
+            }
+            if holdFrames == 0 { vendorColOff = nil }
+            return last
+        }
+        holdFrames = 0
         var img = [Float](repeating: 0, count: w * h)
         // True when the values end up on the factory (radiometric) count scale; only then are °C valid.
         var radiometric = false
@@ -285,7 +392,7 @@ final class FrameProcessor: @unchecked Sendable {
         if let cal = calibration, settings.useLensCalibration || factoryBases == nil,
            factoryBases == nil || Self.sameSensorSetup(cal, raw) {
             mode = .lensCover
-            let configured = Self.sensorConfigured(raw)
+            let configured = Self.sensorConfigured(raw) && !(frameHigh && factoryBases2 == nil)
             // Under the vendor setup the factory output is 8x raw / 4 = 2 counts per raw count (else 1).
             let scale: Float = configured && factoryBases != nil ? 2 : 1
             // Blind-row drift, as in the original TEC_RefLine_Process: per column median of the
@@ -314,9 +421,10 @@ final class FrameProcessor: @unchecked Sendable {
             // gain, so only the level differs. Take it from the factory correction of this frame (robust mean).
             if let bases = factoryBases, let k = gain {
                 var fac = [Float](repeating: 0, count: w * h)
-                if configured { vendorCorrect(raw, bases: bases, gain: k, into: &fac) }
+                if configured { vendorCorrect(raw, bases: frameHigh ? factoryBases2! : bases, high: frameHigh, gain: k, into: &fac) }
                 else { factoryCorrect(raw, bases: bases, gain: k, fpa: fpa, into: &fac) }
                 sensorConfigured = configured
+                sensorHighRange = configured && frameHigh
                 var diff = (0..<(w * h)).map { fac[$0] - img[$0] }
                 let shift = Self.trimmedMean(&diff, window: 60)
                 for i in 0..<img.count { img[i] += shift }
@@ -325,14 +433,17 @@ final class FrameProcessor: @unchecked Sendable {
         } else if let bases = factoryBases, let k = gain {
             mode = .factory
             radiometric = true
-            if Self.sensorConfigured(raw) {
-                vendorCorrect(raw, bases: bases, gain: k, into: &img)
+            // High range without its tables: treat as unconfigured, so the apps' self-heal restores the normal setup.
+            if Self.sensorConfigured(raw) && !(frameHigh && factoryBases2 == nil) {
+                vendorCorrect(raw, bases: frameHigh ? factoryBases2! : bases, high: frameHigh, gain: k, into: &img)
                 sensorConfigured = true
-                selectPattern(vendor: true)
+                sensorHighRange = frameHigh
+                selectPattern(frameHigh ? .high : .vendor)
             } else {
                 factoryCorrect(raw, bases: bases, gain: k, fpa: fpa, into: &img)
-                selectPattern(vendor: false)
+                selectPattern(.plain)
                 sensorConfigured = false
+                sensorHighRange = false
             }
             if settings.destripe { destripe(&img) }
         } else {
@@ -379,19 +490,29 @@ final class FrameProcessor: @unchecked Sendable {
         lastMode = mode
         let (oriented, ow, oh) = orient(img, width: w, height: h)
         let (orientedMeasure, _, _) = orient(measure, width: w, height: h)
-        return render(oriented, measure: orientedMeasure, width: ow, height: oh, raw: raw, mode: mode,
-                      fpa: radiometric && sensorConfigured ? lastCavC : fpa,
-                      radiometric: radiometric)
+        let out = render(oriented, measure: orientedMeasure, width: ow, height: oh, raw: raw, mode: mode,
+                         fpa: radiometric && sensorConfigured ? lastCavC : fpa,
+                         radiometric: radiometric)
+        lastOutput = out
+        if let out { decideRange(out, time: raw.timestamp) }
+        return out
     }
 
     /// Vendor NUC_NonStbComp_Process plus the delta-matrix mean: 500 + VoCompVal, truncated, where
     /// VoCompVal = (mBase >> 2) - speedVo - VoDrift(cav); VoDrift = e2 cav^2 + e1 cav + e0 (file 0x0A, per base);
     /// speedVo = poly4(cav) * speed / 5, speed = cavity warming rate in degC/min (sampled every 10 s, mean over
     /// 3000 frames, 6000 when slow). Returns 0 without the file (then the level is not compensated).
-    private func levelCompensation(base: FactoryNUC.Base, baseIndex: Int, cavF4: Int, time: Double) -> Float {
+    /// High range (vendor gear 2): nucOffset = 2500 - speedVo / 8; the mBase and drift terms are dropped (file 0x0A
+    /// has no gear-2 data).
+    private func nucOffset(base: FactoryNUC.Base, baseIndex: Int, cavF4: Int, time: Double, high: Bool) -> Float {
+        let comp = levelCompensation(base: base, baseIndex: baseIndex, cavF4: cavF4, time: time, high: high)
+        return (high ? 2500 : 5000) + comp
+    }
+
+    private func levelCompensation(base: FactoryNUC.Base, baseIndex: Int, cavF4: Int, time: Double, high: Bool) -> Float {
         let cav = Float(cavF4) / 200
         lastCavC = cav
-        guard let e = nonStationary, e.count >= 149, baseIndex * 4 + 3 < 144 else { return 0 }
+        guard let e = nonStationary, e.count >= 149, high || baseIndex * 4 + 3 < 144 else { return 0 }
         // warming speed
         if let lc = speedLastCav {
             if abs(cav - lc) > 0.5 || time - speedLastT > 10 {
@@ -411,9 +532,10 @@ final class FrameProcessor: @unchecked Sendable {
             speed = tail.reduce(0, +) / Float(tail.count)
         }
         let c = Double(cav), k = baseIndex * 4
-        let drift = e[k + 2] * c * c + e[k + 1] * c + e[k]
         let sv = (((e[144] * c + e[145]) * c + e[146]) * c + e[147]) * c + e[148]
         let speedVo = sv * Double(speed) / 5
+        if high { return Float(Int(-speedVo / 8)) }
+        let drift = e[k + 2] * c * c + e[k + 1] * c + e[k]
         var sum = 0.0
         for i in 0..<(96 * 96) { sum += Double(base.offset[i]) }
         let mBase = Int(sum / Double(96 * 96))
@@ -430,10 +552,25 @@ final class FrameProcessor: @unchecked Sendable {
             && Int(cal.reference[m + 15].rounded()) == Int(raw.words[m + 15])
     }
 
+    /// Configured as the vendor app does, in either range.
+    /// Same integration time and IC register in two frames.
+    static func sameSensorWords(_ a: RawFrame, _ b: RawFrame) -> Bool {
+        let m = 120 * FrameLayout.width
+        return a.words[m + 10] == b.words[m + 10] && a.words[m + 15] == b.words[m + 15]
+    }
+
     static func sensorConfigured(_ raw: RawFrame) -> Bool {
         let m = 120 * FrameLayout.width
         let it = raw.words[m + 10], ic = raw.words[m + 15]
-        return ic == 5 && it >= 40 && it < 110
+        return (ic == 5 && it >= 40 && it < 110) || sensorHigh(raw)
+    }
+
+    /// High temperature range: IC 7 with the short integration time (about 50). The power-on default also has IC 7,
+    /// but integration time 118. (Metadata word 13 is always 0 from the camera: the vendor app fills in its gear.)
+    static func sensorHigh(_ raw: RawFrame) -> Bool {
+        let m = 120 * FrameLayout.width
+        let it = raw.words[m + 10], ic = raw.words[m + 15]
+        return ic == 7 && it >= 20 && it < 80
     }
 
     /// Cavity temperature (degC x 50) from metadata row 120 word 1, as the vendor reads it.
@@ -449,7 +586,9 @@ final class FrameProcessor: @unchecked Sendable {
     /// r = 8 raw - B - dB (96 x 116); blind rows 0-6: v = 5000 + r/4, colRef = per column median then mean within 30,
     /// mCompRef = mean(colRef) - 5000, column offsets colRef - mean (smoothed over frames);
     /// out = 5000 + (r - 4 mCompRef) * K / 4 - colOff.
-    private func vendorCorrect(_ raw: RawFrame, bases: [FactoryNUC.Base], gain: [Float], into out: inout [Float]) {
+    /// Cavity history and base selection (shared with the frames held during a range switch).
+    @discardableResult
+    private func selectVendorBase(_ raw: RawFrame, bases: [FactoryNUC.Base], high: Bool) -> Int {
         let cav = Self.cavity50(raw)
         // Spike rejection (vendor: > 0.4 degC from the last sample). A real step (stream paused while the camera
         // warmed or cooled) would otherwise be rejected forever: accept it after 5 frames in a row and restart.
@@ -460,16 +599,31 @@ final class FrameProcessor: @unchecked Sendable {
         if cavHistory.count > 32 { cavHistory.removeFirst(cavHistory.count - 32) }
         let cavF4 = cavHistory.reduce(0, +) * 4 / cavHistory.count
         let cavF = cavF4 / 4
-        if vendorBase < 0 || abs(cavF - vendorBaseCav) >= 10 {
+        if vendorBase < 0 || vendorBase >= bases.count || abs(cavF - vendorBaseCav) >= 10 {
             var idx = 0
             for (i, b) in bases.enumerated() where b.temp <= cavF { idx = i }
             vendorBaseCav = cavF
             if idx != vendorBase {
                 if vendorBase >= 0 { speedLastCav = Float(cavF) / 50; speedLastT = raw.timestamp }
                 vendorBase = idx
-                onSensorPlatform?(bases[idx].platform)
+                if high { lastPlatformFix = raw.timestamp }   // the check below waits for this write first
+                onSensorRegisters?([(SensorSetup.platformRegister(high: high), bases[idx].platform)])
             }
         }
+        // In the high range the platform byte goes to register 9, which the frame reports in word 3: re-send it if a
+        // write was lost (the raw level is about half without it, readings far off).
+        if high, vendorBase >= 0 {
+            let vref = Int(raw.words[120 * FrameLayout.width + 3]), want = bases[vendorBase].platform
+            if vref != want, raw.timestamp - lastPlatformFix > 2 || raw.timestamp < lastPlatformFix {
+                lastPlatformFix = raw.timestamp
+                onSensorRegisters?([(SensorSetup.platformRegister(high: true), want)])
+            }
+        }
+        return cavF4
+    }
+
+    private func vendorCorrect(_ raw: RawFrame, bases: [FactoryNUC.Base], high: Bool, gain: [Float], into out: inout [Float]) {
+        let cavF4 = selectVendorBase(raw, bases: bases, high: high)
         let base = bases[vendorBase]
         currentBase = vendorBase
         let dF = Float(cavF4 - 4 * base.temp), td = Float(base.tempDiff)
@@ -491,7 +645,7 @@ final class FrameProcessor: @unchecked Sendable {
             colRef[c] = Self.trimmedMean(&col, window: 30)
         }
         let refMean = colRef.reduce(0, +) / Float(w)
-        let nucOffset = 5000 + levelCompensation(base: base, baseIndex: vendorBase, cavF4: cavF4, time: raw.timestamp)
+        let nucOffset = nucOffset(base: base, baseIndex: vendorBase, cavF4: cavF4, time: raw.timestamp, high: high)
         let mComp = refMean - 5000
         var colOff = colRef.map { $0 - refMean }
         if let prev = vendorColOff { for c in 0..<w { colOff[c] = (83 * prev[c] + 45 * colOff[c]) / 128 } }
@@ -1120,9 +1274,10 @@ final class FrameProcessor: @unchecked Sendable {
             calibrated: mode != .none, mode: mode, fpaTemp: fpa,
             sensorWords: raw.sensorWords, raw: raw,
             celsius: converter.map { r in
-                let m = measurement
+                let m = rangeMeasurement
                 return { r.celsius(counts: $0, fpaTemp: fpa, settings: m) ?? .nan }
-            })
+            },
+            highRange: radiometric && sensorHighRange)
     }
 
     /// Catmull-Rom bicubic upscaling of a value field (smooth gradients without blocky pixels).
@@ -1217,9 +1372,10 @@ final class FrameProcessor: @unchecked Sendable {
                         clampToRange: Bool = false) -> Float {
         var a: Float = 0, b: Float = 16383
         var target = t
+        let measurement = rangeMeasurement
         if clampToRange {
-            let floor = r.celsius(counts: a, fpaTemp: fpa, settings: measurement) ?? -.infinity
-            let ceiling = r.celsius(counts: b, fpaTemp: fpa, settings: measurement) ?? .infinity
+            let floor = r.celsius(counts: a, fpaTemp: fpa, settings: rangeMeasurement) ?? -.infinity
+            let ceiling = r.celsius(counts: b, fpaTemp: fpa, settings: rangeMeasurement) ?? .infinity
             if ceiling > floor + 0.2 { target = min(max(t, floor + 0.05), ceiling - 0.05) }
         }
         for _ in 0..<24 {

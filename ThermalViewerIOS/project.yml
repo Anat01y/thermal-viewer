@@ -43,7 +43,7 @@ targets:
       properties:
         CFBundleDisplayName: Thermal
         UISupportedExternalAccessoryProtocols: [com.hikvision.HikThermalDevice]
-        UIBackgroundModes: [external-accessory]
+        UIBackgroundModes: [external-accessory, audio]
         UILaunchScreen: {}
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
         UISupportedInterfaceOrientations~ipad: [UIInterfaceOrientationPortrait, UIInterfaceOrientationPortraitUpsideDown, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]

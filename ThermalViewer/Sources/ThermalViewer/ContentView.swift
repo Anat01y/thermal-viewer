@@ -101,6 +101,11 @@ struct ContentView: View {
                 }
             }
             Section("Measurement") {
+                Picker("Temperature range", selection: $model.settings.temperatureRange) {
+                    ForEach(TemperatureRange.allCases) { Text($0.label).tag($0) }
+                }
+                .help("Automatic switches to the high range above 150 °C and back below 130 °C, like the HIKMICRO app.")
+                .disabled(!model.settings.vendorSensorSetup)
                 Picker("Material", selection: Binding(
                     get: { MeasurementSettings.materials.first { abs($0.1 - model.measurement.emissivity) < 0.001 }?.0 ?? "Custom" },
                     set: { name in if let m = MeasurementSettings.materials.first(where: { $0.0 == name }) { model.measurement.emissivity = m.1 } })) {
@@ -266,6 +271,7 @@ struct ContentView: View {
                         .foregroundStyle(.red)
                 }
                 Text(f.mode.rawValue).foregroundStyle(.secondary)
+                if f.highRange { Text("High range").foregroundStyle(.orange) }
                 Text(String(format: "Sensor %.1f °C", f.fpaTemp)).monospacedDigit().foregroundStyle(.secondary)
                 Text("Range \(model.measurement.format(f.displayLow, f))–\(model.measurement.format(f.displayHigh, f))")
                     .monospacedDigit()

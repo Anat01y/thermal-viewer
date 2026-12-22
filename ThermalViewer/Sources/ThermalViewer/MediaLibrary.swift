@@ -228,7 +228,9 @@ enum OfflineProcessor {
         if let serial { p.radiometry = radiometry?(serial); p.patternSerial = serial }
         if let serial {
             p.gain = FactoryTables.gain(serial: serial) { nil }
-            p.factoryBases = FactoryTables.cachedBackground(serial: serial).flatMap { FactoryTables.parseBackground($0) }
+            let background = FactoryTables.cachedBackground(serial: serial)
+            p.factoryBases = background.flatMap { FactoryTables.parseBackground($0) }
+            p.factoryBases2 = background.flatMap { FactoryTables.parseBackground($0, gear: 2) }
             // Needed for the vendor-path level (recordings made after the sensor setup); without it they read ~14 degC low.
             p.nonStationary = FactoryTables.nonStationary(serial: serial) { nil }
             p.calibration = CalibrationStore.load(serial: serial)

@@ -40,6 +40,12 @@ final class ThermalModel: ObservableObject {
     @Published var tool: RuleTool = .spot
     @Published var alarm: String?
     let camera = VisibleCamera()
+    /// Floating thermal window over other apps (system Picture in Picture).
+    let pip = ThermalPiP()
+    private var lastPipPush = Date.distantPast
+    @Published var pipAuto = UserDefaults.standard.bool(forKey: "pipAuto") {
+        didSet { pip.startsAutomatically = pipAuto; UserDefaults.standard.set(pipAuto, forKey: "pipAuto") }
+    }
     private var lastAlarmFeedback = Date.distantPast
     private nonisolated(unsafe) var recorder: RecordingWriter?
     private var recordingBase: URL?
@@ -52,6 +58,9 @@ final class ThermalModel: ObservableObject {
     }
 
     let accessory = P09Accessory()
+    /// Register writes requested by the processor, written strictly in order (a range switch is 8 writes; the platform
+    /// write that follows must not land among them).
+    private let registerWrites = AsyncStream.makeStream(of: [(reg: Int, value: Int)].self)
     private let queue = DispatchQueue(label: "thermal.processing", qos: .userInteractive)
 
     // Processing-queue state.
@@ -75,6 +84,16 @@ final class ThermalModel: ObservableObject {
     private var calibrationGeneration = 0
 
     init() {
+        pip.startsAutomatically = pipAuto
+        pip.onStopInBackground = { [weak self] in self?.stopForBackground() }
+        let (writes, acc) = (registerWrites.stream, accessory)
+        Task { @MainActor in
+            for await regs in writes {
+                var failed = 0
+                for r in regs where !(await acc.setRegister(r.reg, r.value)) { failed += 1 }
+                if regs.count > 1 { NSLog("ThermalViewer: wrote %d sensor registers (IC %d), %d failed", regs.count, regs[0].value, failed) }
+            }
+        }
         if let d = UserDefaults.standard.data(forKey: "processingSettings"),
            let s = try? JSONDecoder().decode(ProcessingSettings.self, from: d) { settings = s }
         OfflineProcessor.radiometry = { FactoryTables.radiometry(serial: $0) { nil } }
@@ -111,6 +130,7 @@ final class ThermalModel: ObservableObject {
             processor.calibration = cal
             processor.gain = nil
             processor.factoryBases = nil
+            processor.factoryBases2 = nil
             assembler.reset()
         }
         let generation = connectionGeneration
@@ -123,7 +143,7 @@ final class ThermalModel: ObservableObject {
     nonisolated(unsafe) private var lastSetupRequest: Double = 0
     func configureSensor() async {
         guard settings.vendorSensorSetup else {
-            queue.async { [processor] in processor.onSensorPlatform = nil }
+            queue.async { [processor] in processor.onSensorRegisters = nil }
             return
         }
         guard !sensorSetupRunning else { return }
@@ -134,16 +154,19 @@ final class ThermalModel: ObservableObject {
             if attempt > 0 { try? await Task.sleep(nanoseconds: 300_000_000) }
             params = await accessory.readNucParam(1)
         }
-        if let p = params, let regs = SensorSetup.registers(responsivity: p[0]) {
+        let k = params?[0]
+        if let k, let regs = SensorSetup.registers(responsivity: k) {
             var failed = 0
             for r in regs where !(await accessory.setRegister(r.reg, r.value)) { failed += 1 }
-            NSLog("ThermalViewer: sensor setup k=%.4f IT=%d, %d write(s) failed", p[0], regs[1].value, failed)
+            NSLog("ThermalViewer: sensor setup k=%.4f IT=%d, %d write(s) failed", k, regs[1].value, failed)
         } else {
             NSLog("ThermalViewer: NUC_PARAM read failed; sensor left at defaults")
         }
-        let acc = accessory
+        // Register writes the processor asks for (platform byte on base changes, the set on a range switch), in order.
+        let writes = registerWrites.continuation
         queue.async { [processor] in
-            processor.onSensorPlatform = { v in Task { @MainActor in _ = await acc.setRegister(8, v) } }
+            processor.responsivity = k
+            processor.onSensorRegisters = { regs in writes.yield(regs) }
             processor.forceBaseReselect()
         }
     }
@@ -205,17 +228,20 @@ final class ThermalModel: ObservableObject {
         queue.async { [processor] in processor.nonStationary = nonStat }
         await configureSensor()
         guard current() else { return }
-        let bases = FactoryTables.cachedBackground(serial: serial).flatMap { FactoryTables.parseBackground($0) }
+        let backgroundFile = FactoryTables.cachedBackground(serial: serial)
+        let bases = backgroundFile.flatMap { FactoryTables.parseBackground($0) }
+        let bases2 = backgroundFile.flatMap { FactoryTables.parseBackground($0, gear: 2) }
         var needBackground = bases == nil && gain != nil
         if needBackground, !(await accessory.setStreamType(FactoryTables.streamTypeWithBackground)) {
             needBackground = false
             factoryStatus = "Factory calibration: camera refused table download"
         }
         guard current() else { return }
-        let k = gain, b = bases, want = needBackground
+        let k = gain, b = bases, b2 = bases2, want = needBackground
         queue.async { [self] in
             processor.gain = k
             processor.factoryBases = b
+            processor.factoryBases2 = b2
             wantBackground = want
         }
         if want {
@@ -256,8 +282,22 @@ final class ThermalModel: ObservableObject {
     }
 
     func pause() {
-        appActive = false
         queue.async { [processor] in processor.flushPattern() }
+        // Keep streaming for the floating window. When it starts automatically it may only report so just after
+        // the app went to the background: decide a moment later.
+        if pip.isActive { return }
+        if pipAuto && pip.isPossible {
+            Task {
+                try? await Task.sleep(for: .seconds(1.5))
+                if !pip.isActive && UIApplication.shared.applicationState == .background { stopForBackground() }
+            }
+            return
+        }
+        stopForBackground()
+    }
+
+    private func stopForBackground() {
+        appActive = false
         if fusion.mode.usesCamera { camera.stop() }
         guard streaming else { return }
         streaming = false
@@ -304,7 +344,8 @@ final class ThermalModel: ObservableObject {
             return
         }
         FactoryTables.saveBackground(file, serial: serial)
-        queue.async { [processor] in processor.factoryBases = bases }
+        let bases2 = FactoryTables.parseBackground(file, gear: 2)
+        queue.async { [processor] in processor.factoryBases = bases; processor.factoryBases2 = bases2 }
         updateFactoryStatus(gain: true, bases: bases.count)
         Task { _ = await accessory.setStreamType(FactoryTables.streamTypeNormal) }
     }
@@ -344,7 +385,10 @@ final class ThermalModel: ObservableObject {
                 h.seekToEndOfFile(); h.write(raw.words.withUnsafeBufferPointer { Data(buffer: $0) }); try? h.close()
             }
         }
+        processor.rangeSwitchingPaused = calibrationTarget > 0
         if calibrationTarget > 0 {
+            // All frames must share one sensor setup (a range switch mid-capture would give a reference that fits neither).
+            if let first = calibrationFrames.first, !FrameProcessor.sameSensorWords(first, raw) { calibrationFrames = [] }
             calibrationFrames.append(raw)
             let progress = Double(calibrationFrames.count) / Double(calibrationTarget)
             if calibrationFrames.count >= calibrationTarget {
@@ -390,6 +434,11 @@ final class ThermalModel: ObservableObject {
             self.frame = processed
             self.fps = fps
             self.checkAlarm(processed)
+            // Full rate while the floating window is open or may open by itself; otherwise just enough to keep content.
+            if ThermalPiP.isSupported, self.pip.isActive || self.pipAuto || Date().timeIntervalSince(self.lastPipPush) > 0.5 {
+                self.lastPipPush = Date()
+                self.pip.push(processed, measurement: self.measurement, alarm: self.alarm != nil)
+            }
             if self.status.hasPrefix("Starting") { self.status = "" }
             self.queue.async { self.busy = false }
         }

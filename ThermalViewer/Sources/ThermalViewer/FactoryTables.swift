@@ -27,12 +27,16 @@ struct FactoryNUC {
 /// from its log): IC 5, integration time from the camera's responsivity factor, then fixed values.
 /// Register 8 is later set to the selected base's platform value. Registers reset when the camera is unplugged.
 enum SensorSetup {
-    /// k = NUC_PARAM type 1 slot 0. Integration time = trunc(T3 + (T2 - T1) k) with T1 39, T2 89, T3 39.
-    static func registers(responsivity k: Float) -> [(reg: Int, value: Int)]? {
+    /// k = NUC_PARAM type 1 slot 0. Integration time = trunc(T1 + (T2 - T1) k) with T1 39 and T2 89 (normal range)
+    /// or 54 (high range). The high range ("gear 2") is the same set of registers with other values; afterwards the
+    /// selected base's platform byte goes to register 9 instead of 8 (vendor AvgType 1 vs 2).
+    static func registers(responsivity k: Float, high: Bool = false) -> [(reg: Int, value: Int)]? {
         guard k.isFinite, k > 0.3, k < 1.5 else { return nil }
-        let it = Int(39 + 50 * k)
-        return [(1, 5), (2, it), (6, 0), (8, 17), (9, 16), (16, 3), (17, 39), (22, 1)]
+        if high { return [(1, 7), (2, Int(39 + 15 * k)), (6, 1), (8, 16), (9, 19), (16, 3), (17, 39), (22, 1)] }
+        return [(1, 5), (2, Int(39 + 50 * k)), (6, 0), (8, 17), (9, 16), (16, 3), (17, 39), (22, 1)]
     }
+    /// Register that takes the selected base's platform byte.
+    static func platformRegister(high: Bool) -> Int { high ? 9 : 8 }
 }
 
 enum FactoryTables {

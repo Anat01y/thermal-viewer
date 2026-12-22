@@ -109,6 +109,13 @@ struct SettingsView: View {
                 } header: { Text("Range") } footer: {
                     Text("Fix one or both ends of the colour scale, e.g. low 0 °C with an automatic high to bring out the ground under a cold sky. Temperatures beyond a fixed end get the palette's end colour.")
                 }
+                if ThermalPiP.isSupported {
+                    Section {
+                        Toggle("Open when leaving the app", isOn: $model.pipAuto)
+                    } header: { Text("Floating window (Picture in Picture)") } footer: {
+                        Text("Keeps the live thermal image with its readings on screen over other apps. Open it any time with the button next to the view menu.")
+                    }
+                }
                 Section("On-screen readings") {
                     Toggle("Hottest point", isOn: $model.measurement.showMax)
                     Toggle("Coldest point", isOn: $model.measurement.showMin)
@@ -164,6 +171,10 @@ struct SettingsView: View {
 
     private var measurementSection: some View {
         Section {
+            Picker("Temperature range", selection: $model.settings.temperatureRange) {
+                ForEach(TemperatureRange.allCases) { Text($0.label).tag($0) }
+            }
+            .disabled(!model.settings.vendorSensorSetup)
             Picker("Material", selection: Binding(
                 get: { MeasurementSettings.materials.first { abs($0.1 - model.measurement.emissivity) < 0.001 }?.0 ?? "Custom" },
                 set: { n in if let m = MeasurementSettings.materials.first(where: { $0.0 == n }) { model.measurement.emissivity = m.1 } })) {
@@ -187,7 +198,7 @@ struct SettingsView: View {
                     value: $model.measurement.offset, in: -10...10, step: 0.5)
             Toggle("Fahrenheit", isOn: $model.measurement.fahrenheit)
         } header: { Text("Measurement") } footer: {
-            Text("Set ambient to the room or outdoor air temperature. Use Correction to match a reference thermometer.")
+            Text("Automatic range switches to high temperature above 150 °C and back below 130 °C, like the HIKMICRO app. Set ambient to the room or outdoor air temperature. Use Correction to match a reference thermometer.")
         }
     }
 

@@ -15,6 +15,8 @@ struct ContentView: View {
             topBar
             ZStack {
                 Color.black
+                // Content source of the floating window; must be in the view hierarchy, covered by the live view.
+                if ThermalPiP.isSupported { PiPLayerHost(layer: model.pip.displayLayer) }
                 if let f = model.frame {
                     FusionView(mode: model.fusion.mode, settings: model.fusion, camera: model.camera, thermalImage: f.image,
                                thermal: {
@@ -103,11 +105,16 @@ struct ContentView: View {
                         HStack(spacing: 4) { Circle().fill(.red).frame(width: 7); Text(since, style: .timer).monospacedDigit() }
                             .font(.caption).foregroundStyle(.red)
                     }
-                    Text("\(f.mode.rawValue) · sensor \(f.fpaTemp, specifier: "%.1f") °C · \(Int(model.fps)) fps")
-                        .font(.caption2).foregroundStyle(.secondary)
+                    HStack(spacing: 4) {
+                        Text("\(f.mode.rawValue) · sensor \(f.fpaTemp, specifier: "%.1f") °C · \(Int(model.fps)) fps")
+                            .foregroundStyle(.secondary)
+                        if f.highRange { Text("· high range").foregroundStyle(.orange) }
+                    }
+                    .font(.caption2)
                 }
             }
             Spacer()
+            if ThermalPiP.isSupported { PiPButton(pip: model.pip) }
             Menu {
                 Picker("View", selection: $model.fusion.mode) {
                     ForEach(ViewMode.allCases) { Label($0.rawValue, systemImage: $0.icon).tag($0) }
@@ -239,5 +246,17 @@ struct PaletteSwatch: View {
             let v = lut[i]
             return Color(red: Double(v & 0xff) / 255, green: Double((v >> 8) & 0xff) / 255, blue: Double((v >> 16) & 0xff) / 255)
         }
+    }
+}
+
+/// Opens or closes the floating thermal window.
+struct PiPButton: View {
+    @ObservedObject var pip: ThermalPiP
+    var body: some View {
+        Button { pip.isActive ? pip.stop() : pip.start() } label: {
+            Image(systemName: pip.isActive ? "pip.exit" : "pip.enter").font(.title3).padding(6)
+        }
+        .disabled(!pip.isActive && !pip.isPossible)
+        .accessibilityLabel(pip.isActive ? "Close floating window" : "Open floating window")
     }
 }

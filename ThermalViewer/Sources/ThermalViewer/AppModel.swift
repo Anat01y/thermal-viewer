@@ -103,15 +103,22 @@ final class AppModel: ObservableObject {
             if attempt > 0 { usleep(300_000) }
             n = p09_read_nuc_param(loc, 1, &p)
         }
-        if n == 10, let regs = SensorSetup.registers(responsivity: p[0]) {
+        let k: Float? = n == 10 ? p[0] : nil
+        if let k, let regs = SensorSetup.registers(responsivity: k) {
             let failed = regs.filter { p09_set_register(loc, Int32($0.reg), Int32($0.value)) != 0 }
-            NSLog("ThermalViewer: sensor setup k=%.4f IT=%d, %d write(s) failed", p[0], regs[1].value, failed.count)
+            NSLog("ThermalViewer: sensor setup k=%.4f IT=%d, %d write(s) failed", k, regs[1].value, failed.count)
         } else {
             NSLog("ThermalViewer: NUC_PARAM read failed (%ld); sensor left at defaults", n)
         }
+        // Register writes the processor asks for (platform byte on base changes, the set on a range switch), in order.
+        let writes = DispatchQueue(label: "thermal.sensor-registers", qos: .userInitiated)
         queue.async {
-            processor.onSensorPlatform = { v in
-                DispatchQueue.global(qos: .userInitiated).async { _ = p09_set_register(loc, 8, Int32(v)) }
+            processor.responsivity = k
+            processor.onSensorRegisters = { regs in
+                writes.async {
+                    let failed = regs.filter { p09_set_register(loc, Int32($0.reg), Int32($0.value)) != 0 }
+                    if regs.count > 1 { NSLog("ThermalViewer: wrote %d sensor registers (IC %d), %d failed", regs.count, regs[0].value, failed.count) }
+                }
             }
             processor.forceBaseReselect()
         }
@@ -170,6 +177,7 @@ final class AppModel: ObservableObject {
         capture.queue.async { [processor, assembler] in
             processor.gain = nil
             processor.factoryBases = nil
+            processor.factoryBases2 = nil
             assembler.reset()
         }
         Task.detached(priority: .userInitiated) { [processor = self.processor, capture = self.capture] in
@@ -195,9 +203,11 @@ final class AppModel: ObservableObject {
             if wantSetup {
                 Self.configureSensor(locationID: dev.locationID, processor: processor, queue: capture.queue)
             } else {
-                capture.queue.async { processor.onSensorPlatform = nil }
+                capture.queue.async { processor.onSensorRegisters = nil }
             }
-            let cached = FactoryTables.cachedBackground(serial: dev.serial).flatMap { FactoryTables.parseBackground($0) }
+            let cachedFile = FactoryTables.cachedBackground(serial: dev.serial)
+            let cached = cachedFile.flatMap { FactoryTables.parseBackground($0) }
+            let cached2 = cachedFile.flatMap { FactoryTables.parseBackground($0, gear: 2) }
             NSLog("ThermalViewer: start %@ gain=%d cachedBases=%d", dev.serial, k == nil ? 0 : 1, cached?.count ?? -1)
             var wantTables = cached == nil && k != nil
             if wantTables {
@@ -215,6 +225,7 @@ final class AppModel: ObservableObject {
                 self.capture.queue.async {
                     processor.gain = k
                     processor.factoryBases = cached
+                    processor.factoryBases2 = cached2
                     processor.radiometry = radiometry
                     self.framesWithoutFile = 0
                     self.wantBackground = want
@@ -269,7 +280,8 @@ final class AppModel: ObservableObject {
             return
         }
         FactoryTables.saveBackground(file, serial: dev.serial)
-        capture.queue.async { [processor] in processor.factoryBases = bases }
+        let bases2 = FactoryTables.parseBackground(file, gear: 2)
+        capture.queue.async { [processor] in processor.factoryBases = bases; processor.factoryBases2 = bases2 }
         updateFactoryStatus(gain: factoryGainLoaded, bases: bases.count)
         // Back to the normal stream, so the camera stops resending the file at every start.
         let loc = dev.locationID
@@ -323,7 +335,10 @@ final class AppModel: ObservableObject {
         frameTimes.removeAll { now - $0 > 1 }
         let currentFPS = Double(frameTimes.count)
 
+        processor.rangeSwitchingPaused = calibrationTarget > 0
         if calibrationTarget > 0 {
+            // All frames must share one sensor setup (a range switch mid-capture would give a reference that fits neither).
+            if let first = calibrationFrames.first, !FrameProcessor.sameSensorWords(first, raw) { calibrationFrames = [] }
             calibrationFrames.append(raw)
             let progress = Double(calibrationFrames.count) / Double(calibrationTarget)
             if calibrationFrames.count >= calibrationTarget {
